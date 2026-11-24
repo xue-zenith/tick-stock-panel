@@ -1676,6 +1676,17 @@ class QuoteService:
                     for acc_id in paper_trading.list_account_ids(data_dir):
                         paper_events.extend(
                             paper_trading.evaluate_intraday(data_dir, snapshot, account_id=acc_id))
+                        # short_blade 专属分钟执行器：严格按账户隔离，避免通用日线
+                        # strategy 事件触发它，也不改变其他模拟账户的跟单语义。
+                        if acc_id == "short_blade_20261119":
+                            try:
+                                from app.strategy.short_blade_live import drain_events, submit_cycle
+                                submit_cycle(
+                                    self._app_state, snapshot, now=cn_now(),
+                                )
+                                paper_events.extend(drain_events())
+                            except Exception:
+                                logger.exception("short_blade 专属模拟执行失败")
                         feed = rule_events + paper_watch_events
                         if feed:
                             created = paper_auto.on_rule_events(data_dir, feed, account_id=acc_id)
