@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import time
 from datetime import datetime
 from datetime import time as dt_time
 
@@ -74,7 +75,7 @@ def test_final_snapshot_before_boundary_skips_disk(service) -> None:
     boundary = _beijing_ms(15, 0)
 
     qs._process_full_market_records(
-        [_record(boundary - 60_000)], t0=0.0, now_ts=0.0,
+        [_record(boundary - 60_000)], t0=time.perf_counter(), now_ts=0.0,
         final_boundary_ms=boundary,
     )
 
@@ -90,7 +91,7 @@ def test_final_snapshot_after_boundary_writes(service) -> None:
     boundary = _beijing_ms(15, 0)
 
     qs._process_full_market_records(
-        [_record(boundary + 30_000)], t0=0.0, now_ts=0.0,
+        [_record(boundary + 30_000)], t0=time.perf_counter(), now_ts=0.0,
         final_boundary_ms=boundary,
     )
 
@@ -107,7 +108,7 @@ def test_snapshot_without_timestamp_never_confirmed(service) -> None:
     rec.pop("timestamp")
 
     qs._process_full_market_records(
-        [rec], t0=0.0, now_ts=0.0, final_boundary_ms=_beijing_ms(15, 0),
+        [rec], t0=time.perf_counter(), now_ts=0.0, final_boundary_ms=_beijing_ms(15, 0),
     )
 
     assert qs._last_final_confirmed is False
@@ -120,7 +121,7 @@ def test_normal_poll_ignores_boundary(service) -> None:
     qs, repo, events = service
 
     qs._process_full_market_records(
-        [_record(_beijing_ms(14, 59))], t0=0.0, now_ts=0.0,
+        [_record(_beijing_ms(14, 59))], t0=time.perf_counter(), now_ts=0.0,
     )
 
     assert qs._last_final_confirmed is None

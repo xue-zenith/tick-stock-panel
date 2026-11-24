@@ -737,6 +737,14 @@ export function Data() {
             running={quoteStatus.data?.running ?? false}
             isTrading={quoteStatus.data?.is_trading_hours ?? false}
             lastFetchMs={quoteStatus.data?.last_fetch_ms ?? null}
+            latency={{
+              samples: quoteStatus.data?.fetch_latency_sample_count ?? 0,
+              p50Ms: quoteStatus.data?.fetch_latency_p50_ms ?? null,
+              p95Ms: quoteStatus.data?.fetch_latency_p95_ms ?? null,
+              p99Ms: quoteStatus.data?.fetch_latency_p99_ms ?? null,
+              overInterval: quoteStatus.data?.fetch_over_interval_count ?? 0,
+              noUpdate: quoteStatus.data?.fetch_no_update_count ?? 0,
+            }}
             intervalS={quoteInterval.data?.interval ?? quoteStatus.data?.interval_s ?? 6}
             intervalMin={quoteInterval.data?.min_interval ?? 6}
             intervalMax={quoteInterval.data?.max_interval ?? 60}

@@ -26,8 +26,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from datetime import date, datetime, timedelta
@@ -59,6 +61,14 @@ _FINAL_CONFIRM_SLACK_MS = 5_000
 # 由管道按官方日线值级校正 —— 避免定版重试与权威重建互相覆盖。
 _FINAL_BOUNDARY = {"morning_final": dt_time(11, 30), "close_final": dt_time(15, 0)}
 _FINAL_DEADLINE = {"morning_final": dt_time(12, 10), "close_final": dt_time(15, 30)}
+
+
+def _elapsed_ms(started_at: float) -> float | None:
+    """接受 perf_counter 起点; 测试桩或错误调用传 0/未来值时不伪造超长耗时。"""
+    if not isinstance(started_at, (int, float)) or not math.isfinite(started_at) or started_at <= 0:
+        return None
+    elapsed = (time.perf_counter() - started_at) * 1000
+    return elapsed if math.isfinite(elapsed) and elapsed >= 0 else None
 
 
 def _body_with_quote(body: str, ev: dict) -> str:
@@ -329,6 +339,8 @@ class QuoteService:
         # 拉取元信息 (给 SSE / status 用)
         self._fetch_time: float = 0.0       # perf_counter (用于计算 quote_age_ms)
         self._fetch_ms: float = 0.0         # 拉取耗时 (毫秒)
+        self._fetch_latency_samples: deque[float] = deque(maxlen=256)
+        self._fetch_outcomes: deque[bool] = deque(maxlen=256)
         # _fetched_at 持久化到 preferences: 进程重启后仍能显示"最后获取"时间,
         # 不因关闭开关/重启而归零 (数据页卡片常驻显示, 方便判断上次拉取时刻)。
         try:
@@ -747,6 +759,18 @@ class QuoteService:
     def status(self) -> dict:
         """返回行情服务状态。"""
         age = (time.perf_counter() - self._fetch_time) * 1000 if self._fetch_time else -1
+        with self._lock:
+            latency_samples = tuple(self._fetch_latency_samples)
+            fetch_outcomes = tuple(self._fetch_outcomes)
+            last_fetch_duration_ms = self._fetch_ms
+        ordered_latencies = sorted(latency_samples)
+
+        def percentile(fraction: float) -> int | None:
+            if not ordered_latencies:
+                return None
+            index = round((len(ordered_latencies) - 1) * fraction)
+            return round(ordered_latencies[index])
+
         mode = self.realtime_mode()
         phase = self._market_phase()
         final_key = self._final_sync_key(phase)
@@ -763,6 +787,16 @@ class QuoteService:
             "index_symbol_count": self._index_symbol_count,
             "etf_symbol_count": self._etf_symbol_count,
             "quote_age_ms": round(age, 0) if age >= 0 else None,
+            "last_fetch_duration_ms": round(last_fetch_duration_ms) if latency_samples else None,
+            "fetch_latency_sample_count": len(latency_samples),
+            "fetch_latency_p50_ms": percentile(0.50),
+            "fetch_latency_p95_ms": percentile(0.95),
+            "fetch_latency_p99_ms": percentile(0.99),
+            "fetch_over_interval_count": sum(
+                value > self._interval * 1000 for value in latency_samples
+            ),
+            "fetch_success_count": sum(fetch_outcomes),
+            "fetch_no_update_count": len(fetch_outcomes) - sum(fetch_outcomes),
             # 交易时段 = 连续竞价; polling_window 另行返回,避免午休/收盘缓冲误显示为交易中。
             "is_trading_hours": self._is_continuous_trading(),
             "is_polling_window": self._should_poll_for_phase(phase),
@@ -878,6 +912,8 @@ class QuoteService:
                 logger.info("最终行情同步开始")
             snapshot = self._fetch_full_market_quotes(final_boundary_ms=final_boundary_ms)
             updated = self._fetched_at > before
+            with self._lock:
+                self._fetch_outcomes.append(updated)
             self._last_quote_key = key
             self._last_quote_outcome = updated
             self._last_quote_completed = time.perf_counter()
@@ -1146,13 +1182,15 @@ class QuoteService:
             if r.get("symbol") not in all_index_symbols and r.get("symbol") not in all_etf_symbols
         ]
 
-        fetch_ms = (time.perf_counter() - t0) * 1000
+        fetch_ms = _elapsed_ms(t0)
         fetched_at = time.time() * 1000
 
         # ---- 更新元信息 ----
         with self._lock:
             self._fetch_time = now_ts
-            self._fetch_ms = fetch_ms
+            if fetch_ms is not None:
+                self._fetch_ms = fetch_ms
+                self._fetch_latency_samples.append(fetch_ms)
             self._fetched_at = fetched_at
             self._symbol_count = len(stock_records)
             self._etf_symbol_count = len(etf_records)
@@ -1163,7 +1201,15 @@ class QuoteService:
                 logger.info("指数本轮获取失败,沿用上轮缓存: %d 只", self._index_symbol_count)
 
         _persist_last_fetch(fetched_at)
-        logger.info("行情刷新: %d 只股票, %d 只ETF, %d 只指数, 耗时 %.0fms", len(stock_records), len(etf_records), len(index_records), fetch_ms)
+        if fetch_ms is None:
+            logger.warning("行情刷新计时起点无效; 本轮不计入延迟统计")
+        else:
+            logger.info("行情刷新: %d 只股票, %d 只ETF, %d 只指数, 耗时 %.0fms", len(stock_records), len(etf_records), len(index_records), fetch_ms)
+        if fetch_ms is not None and fetch_ms > self._interval * 1000:
+            logger.warning(
+                "行情取数耗时超过轮询间隔: fetch_ms=%.0f interval_ms=%.0f symbols=%d",
+                fetch_ms, self._interval * 1000, len(records),
+            )
 
         if confirmed_final is False:
             # 边界前的陈旧快照: 展示缓存已更新, 落盘与监控评估留待边界后快照。

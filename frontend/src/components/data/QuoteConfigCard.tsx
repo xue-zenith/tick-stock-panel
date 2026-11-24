@@ -3,11 +3,19 @@ import { AnimatePresence, motion } from 'framer-motion'
 import { Activity, Settings } from 'lucide-react'
 import { Skeleton } from './Skeleton'
 
-export function QuoteConfigCard({ enabled, running, isTrading, lastFetchMs, intervalS, intervalMin, intervalMax, loading, onToggle, toggling, showIntervalEdit, onShowIntervalEdit, onIntervalChange }: {
+export function QuoteConfigCard({ enabled, running, isTrading, lastFetchMs, latency, intervalS, intervalMin, intervalMax, loading, onToggle, toggling, showIntervalEdit, onShowIntervalEdit, onIntervalChange }: {
   enabled: boolean
   running: boolean
   isTrading: boolean
   lastFetchMs: number | null
+  latency?: {
+    samples: number
+    p50Ms: number | null
+    p95Ms: number | null
+    p99Ms: number | null
+    overInterval: number
+    noUpdate: number
+  }
   intervalS: number
   intervalMin: number
   intervalMax: number
@@ -94,6 +102,20 @@ export function QuoteConfigCard({ enabled, running, isTrading, lastFetchMs, inte
           <div className="flex items-center justify-between text-[11px]">
             <span className="text-muted">最后获取</span>
             <span className="font-mono text-secondary">{lastFetchTime ?? '—'}</span>
+          </div>
+          <div className="flex items-center justify-between gap-2 text-[10px]">
+            <span className="text-muted">近期耗时 P50/P95/P99</span>
+            <span className="font-mono text-secondary text-right">
+              {latency?.samples
+                ? `${latency.p50Ms ?? '—'}/${latency.p95Ms ?? '—'}/${latency.p99Ms ?? '—'} ms`
+                : '采样中'}
+            </span>
+          </div>
+          <div className="flex items-center justify-between text-[10px]">
+            <span className="text-muted">超轮询间隔 / 未更新</span>
+            <span className="font-mono text-secondary">
+              {latency?.samples ? `${latency.overInterval} / ${latency.noUpdate}` : '—'}
+            </span>
           </div>
         </div>
       )}

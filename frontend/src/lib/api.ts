@@ -3291,6 +3291,14 @@ export const api = {
       final_sync_done?: boolean
       final_sync_failed?: string | null
       last_fetch_ms: number | null
+      last_fetch_duration_ms?: number | null
+      fetch_latency_sample_count?: number
+      fetch_latency_p50_ms?: number | null
+      fetch_latency_p95_ms?: number | null
+      fetch_latency_p99_ms?: number | null
+      fetch_over_interval_count?: number
+      fetch_success_count?: number
+      fetch_no_update_count?: number
     }>('/api/intraday/status'),
   quoteInterval: () =>
     request<{ interval: number; min_interval: number; max_interval: number }>(

@@ -1,3 +1,4 @@
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -126,7 +127,9 @@ def test_partial_quotes_merge_both_raw_and_enriched_instead_of_replacing(market,
     monkeypatch.setattr(quote_service, "_persist_last_fetch", lambda *a: None)
     rows = [{"symbol": s, "last_price": 10., "open": 10., "high": 11., "low": 9., "volume": 100.}
             for s in ["600519.SH", "159558.SZ"]]
-    service._process_full_market_records(rows, t0=0., now_ts=0., partial_assets={"stock", "etf"})
+    service._process_full_market_records(
+        rows, t0=time.perf_counter(), now_ts=0., partial_assets={"stock", "etf"},
+    )
     assert writes == [("raw", "stock"), ("raw", "etf"), ("enriched", "stock", True), ("enriched", "etf", True)]
 
 

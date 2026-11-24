@@ -1,4 +1,5 @@
 """回归测试: 实时指数 merge 不截断盘后管道写入的全量分区 (PR #46 问题 3)。"""
+import time
 from datetime import date
 
 import polars as pl
@@ -144,7 +145,7 @@ def test_index_live_write_without_monitor_rules(monkeypatch) -> None:
             "amount": 10000.0,
             "timestamp": ts,
         }],
-        t0=0.0,
+        t0=time.perf_counter(),
         now_ts=0.0,
     )
 
