@@ -1,0 +1,14 @@
+name: akshare
+display_name: "AKShare (东方财富公开行情)"
+runtime: python
+entry: app.plugins.akshare.provider:AKShareProvider
+check: app.plugins.akshare.provider:availability
+datasets: [minute]
+description: "通过 AKShare 获取 A 股股票与指数分钟 K；数据来自公开行情接口，可能限流或中断。"
+install_hint: "在数据源设置中安装插件依赖 AKShare。"
+homepage: "https://github.com/akfamily/akshare"
+usage_notes:
+  - "支持股票和指数 1 分钟 K，统一转换为北京时间墙钟及平台分钟数据结构。"
+  - "仅短刀账户通过专用方法补充东方财富量比、换手率、流通市值和今开快照；不声明全局 realtime 能力。"
+  - "东方财富分钟接口仅提供近期数据；1 分钟历史窗口有限，不能替代长期分钟历史库。"
+  - "公开行情接口可能限流、延迟或不可用；请求失败会明确报错，不会伪造空数据或切换数据源。"
