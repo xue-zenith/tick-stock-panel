@@ -1351,12 +1351,18 @@ def fetch_minute_single(
     *,
     capset: CapabilitySet,
     raw_basis: bool = False,
+    provider_name: str | None = None,
 ) -> pl.DataFrame:
+    """拉取单标的当日分钟K; provider_name 仅供账户隔离的专属流程显式指定。"""
     source = preferences.data_source_stamp()
-    key = (source, capset, _selected_minute_provider_name(), symbol, trade_date, asset_type, raw_basis)
+    selected = provider_name or _selected_minute_provider_name()
+    key = (source, capset, selected, symbol, trade_date, asset_type, raw_basis)
 
     def fetch():
-        frame = _fetch_minute_single(symbol, trade_date, asset_type, capset=capset, raw_basis=raw_basis)
+        frame = _fetch_minute_single(
+            symbol, trade_date, asset_type, capset=capset, raw_basis=raw_basis,
+            provider_name=provider_name,
+        )
         if source != preferences.data_source_stamp():
             raise WorkBusyError("分钟数据源配置已变化，请重新加载")
         return frame
@@ -1365,7 +1371,8 @@ def fetch_minute_single(
 
 
 def _fetch_minute_single(
-    symbol: str, trade_date: date, asset_type: AssetType, *, capset: CapabilitySet, raw_basis: bool,
+    symbol: str, trade_date: date, asset_type: AssetType, *, capset: CapabilitySet,
+    raw_basis: bool, provider_name: str | None = None,
 ) -> pl.DataFrame:
     """实时拉取单股单日分钟 K(不写入本地)。
 
@@ -1377,6 +1384,29 @@ def _fetch_minute_single(
     # UTC 容器上窗口整体偏移 8 小时, 分时补拉必然为空。
     start_time = datetime(trade_date.year, trade_date.month, trade_date.day, 9, 25, 0, tzinfo=CN_TZ)
     end_time = datetime(trade_date.year, trade_date.month, trade_date.day, 15, 5, 0, tzinfo=CN_TZ)
+
+    if provider_name:
+        provider, fallback, error = _resolve_minute_provider(provider_name)
+        if fallback or error or provider is None:
+            raise ProviderRequestError(
+                f"专属分钟数据源 {provider_name} 不可用: {error or '未注册'}"
+            )
+        try:
+            frame = provider.get_minute(
+                [symbol], start_time, end_time, asset_type=asset_type, freq="1m",
+            )
+            frame = _normalize_minute(frame, source=provider_name)
+            if not frame.is_empty():
+                required = set(CANONICAL_MINUTE_COLS) - {"amount"}
+                if required - set(frame.columns):
+                    raise ProviderRequestError(f"专属分钟数据源 {provider_name} 缺少必需字段")
+                if frame["symbol"].null_count() or frame["datetime"].null_count():
+                    raise ProviderRequestError(f"专属分钟数据源 {provider_name} 标的或时间为空")
+            return frame
+        except ProviderRequestError:
+            raise
+        except Exception as exc:  # explicit provider failures must not cross-fallback
+            raise ProviderRequestError(f"专属分钟数据源 {provider_name} 拉取失败") from exc
 
     # 按用户当前选择的分钟数据源路由，避免无提示跨源。
     df, fallback = _try_custom_minute(

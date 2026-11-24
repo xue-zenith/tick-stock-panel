@@ -267,6 +267,13 @@ def on_rule_events(data_dir: Path, events: list[dict], account_id: str = paper.D
             if not symbol or price is None or price <= 0:
                 continue
             for rule in rules:
+                # short_blade 由专属分钟执行器直接创建带时间戳的模拟单。
+                # 禁止该账户被通用日线/监控事件误触发；不影响其他账户规则。
+                if (account_id == "short_blade_20261119"
+                        and rule.get("match_kind") == "strategy"
+                        and rule.get("match_id") == "short_blade"
+                        and not ev.get("short_blade_runtime")):
+                    continue
                 if not _matches(rule, ev):
                     continue
                 side = _resolve_side(rule, ev)
