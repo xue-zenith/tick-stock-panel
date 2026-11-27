@@ -30,6 +30,9 @@ TaskFactory = Callable[[str, Path, dict[str, Any]], dict[str, Any]]
 
 _SUCCESS_STATUSES = {"succeeded", "succeeded_with_budget_exhausted"}
 _SHUTDOWN_JOIN_SECONDS = 1.0
+# 进度落盘限频: worker 每个组合/折都会上报 (可达每秒多条), 而每次落盘是
+# _STORE_LOCK 内的整文件重写 + fsync, 限频同时压缩锁内持有时长与 IO 频次。
+_PROGRESS_WRITE_INTERVAL_S = 1.0
 
 
 class MiningJobManager:
@@ -52,6 +55,7 @@ class MiningJobManager:
         self._lock = threading.RLock()
         self._threads: dict[str, threading.Thread] = {}
         self._cancel_events: dict[str, threading.Event] = {}
+        self._progress_write_at: dict[str, float] = {}
         self._shutdown = False
 
     @property
@@ -208,6 +212,7 @@ class MiningJobManager:
             with self._lock:
                 self._threads.pop(run_id, None)
                 self._cancel_events.pop(run_id, None)
+                self._progress_write_at.pop(run_id, None)
 
     def _mark_running(self, run_id: str, cancel_event: threading.Event) -> bool:
         with self._lock:
@@ -229,8 +234,14 @@ class MiningJobManager:
         with self._lock:
             if cancel_event.is_set():
                 return
-            self._store.append_event(run_id, "progress", progress)
-            self._store.write_summary(run_id, {"progress": progress})
+            # 限频采样: 窗口内的中间进度不落盘 (summary 以最后一次写入为准,
+            # 终态 write_summary 不经此路径, 不受影响)。
+            now = time.monotonic()
+            if now - self._progress_write_at.get(run_id, 0.0) < _PROGRESS_WRITE_INTERVAL_S:
+                return
+            self._progress_write_at[run_id] = now
+        self._store.append_event(run_id, "progress", progress)
+        self._store.write_summary(run_id, {"progress": progress})
 
     def _finish_success(
         self,

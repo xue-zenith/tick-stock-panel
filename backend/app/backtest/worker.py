@@ -346,7 +346,11 @@ def run_worker_task(
     process = context.Process(
         target=_worker_entry,
         args=(task, events, process_cancel),
-        daemon=False,
+        # daemon=True: multiprocessing 的 atexit 会 join 所有非 daemon 子进程,
+        # 长计算中的 worker 会把应用退出挂住数分钟 (桌面版「退出卡死」)。
+        # daemon 子进程在父进程退出时被直接终止, 退出路径不被长计算阻塞;
+        # 正常取消/RSS 超限路径仍走上方显式 terminate 逻辑, 不受影响。
+        daemon=True,
     )
     parent_rss_before = _rss_bytes()
     try:

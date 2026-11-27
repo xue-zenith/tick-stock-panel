@@ -141,14 +141,22 @@ def run_weekly_mining(app_state: Any, *, now: datetime | None = None) -> dict[st
     if store is None:
         raise RuntimeError("scheduled mining manager has no run store")
 
-    request = build_default_request(repo, config["mining_budget_profile"])
-    fingerprint = build_data_fingerprint(repo, app_state, request)
+    # 先查 claim 再建指纹: 指纹含 backend 全树哈希 + 全部 enriched 分区 stat +
+    # instruments 全量 JSON 化, 周二~周五 claim 已存在时纯属浪费 (跑在管道任务
+    # 线程里拉长任务时长)。claim 命中即返回, 仅真正入队前才构建指纹。
     claim = schedule_claim(day)
-    fingerprint = {**fingerprint, "source": "scheduled", "source_claim": claim}
-
     with _CLAIM_LOCK:
         existing = store.get(claim)
         if existing is not None:
+            return {"status": "already_claimed", "run_id": claim}
+
+    request = build_default_request(repo, config["mining_budget_profile"])
+    fingerprint = build_data_fingerprint(repo, app_state, request)
+    fingerprint = {**fingerprint, "source": "scheduled", "source_claim": claim}
+
+    with _CLAIM_LOCK:
+        # 双检: 拿不到锁的窗口内另一线程可能已完成入队 (确定性 run_id 幂等吸收)。
+        if store.get(claim) is not None:
             return {"status": "already_claimed", "run_id": claim}
 
         prerequisite_error = _prerequisite_error(repo, request)
