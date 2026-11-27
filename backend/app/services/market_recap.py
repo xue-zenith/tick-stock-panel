@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -303,8 +304,12 @@ async def recap_market_stream(
         focus: 用户追加的复盘关注点。
         news: 预检索的新闻列表(P1 不传,留 None 走降级说明;P3 由 news_search 注入)。
     """
-    # 1. 装配市场总览
-    overview = build_market_overview(repo, quote_service, depth_service, as_of)
+    # 1. 装配市场总览。装配是全市场级同步重计算 (enriched 物化 + ext 全量读),
+    # 必须放到工作线程, 否则首帧前的阻塞卡死事件循环上的所有 async 端点
+    # (含 /api/intraday/stream 行情 SSE)。
+    overview = await asyncio.to_thread(
+        build_market_overview, repo, quote_service, depth_service, as_of,
+    )
     as_of_str = overview.get("as_of")
 
     if not as_of_str:
@@ -331,12 +336,16 @@ async def recap_market_stream(
         from app.services import dragon_tiger as dragon_tiger_svc
         from app.services.ai_provider import stream_ai_text
 
-        lhb_ctx = dragon_tiger_svc.build_recap_context(repo.store.data_dir)
+        lhb_ctx = await asyncio.to_thread(
+            dragon_tiger_svc.build_recap_context, repo.store.data_dir,
+        )
 
         # 盘前风向标摘要 (fuyao 专有): 失败/未配置 → 空串
         from app.services import auction_benchmark as auction_benchmark_svc
 
-        bench_ctx = auction_benchmark_svc.build_recap_context(repo.store.data_dir)
+        bench_ctx = await asyncio.to_thread(
+            auction_benchmark_svc.build_recap_context, repo.store.data_dir,
+        )
         user_prompt = _build_user_prompt(overview, news or [], focus, lhb_ctx, bench_ctx)
         got_content = False
         async for delta in stream_ai_text(

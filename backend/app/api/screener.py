@@ -631,7 +631,14 @@ def get_cached(
                 )
     result_dates.add(None)  # 无日期的结果 → 最新分区兜底
     maps_by_date = _ext_maps_for_dates(request.app.state.repo, ext_columns, result_dates)
-    return _cache_payload_with_ext(cached, maps_by_date)
+    # 13MB 级全策略明细的传输压缩 (与 kline 批量端点同一助手/偏好约定);
+    # 延迟导入避免 api 模块级循环。
+    from app.api.kline import _gzip_payload
+
+    return _gzip_payload(
+        request, _cache_payload_with_ext(cached, maps_by_date),
+        pref_key="screener_cached_compress",
+    )
 
 
 @router.get("/cached-summary")
@@ -753,12 +760,14 @@ def get_cached_result(
             if symbol in strategy_ids_by_symbol:
                 strategy_ids_by_symbol[symbol].append(sid)
 
-    return {
+    from app.api.kline import _gzip_payload
+
+    return _gzip_payload(request, {
         "result": result,
         "today_ever_rows": ever_rows,
         "strategy_ids_by_symbol": strategy_ids_by_symbol,
         "updated_at": cached.get("updated_at"),
-    }
+    }, pref_key="screener_cached_compress")
 
 
 @router.get("/market-snapshot")

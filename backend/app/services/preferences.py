@@ -288,6 +288,13 @@ def get_daily_batch_compress() -> bool:
     return bool(raw)
 
 
+def get_screener_cached_compress() -> bool:
+    """策略结果 /cached 大响应是否启用 gzip 传输压缩。默认开启 (13MB 级明文是
+    策略页首屏传输大头); 本机/内网可关闭省服务端 CPU。"""
+    raw = load().get("screener_cached_compress", True)
+    return bool(raw)
+
+
 # ===== 批量端点单请求标的数上限 (daily-batch / minute-batch) =====
 # 这两个上限是「单请求成本」的闸门, 不是业务契约: 成本 ≈ 标的数 × 每只根数
 # (日K 约 12 根, 分时约 240 根, 差 20 倍), 所以两档独立配置而非共用一个数。

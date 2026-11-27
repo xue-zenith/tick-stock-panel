@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -315,6 +316,25 @@ _KLINE_KEEP_COLS = [
 # 流式分析入口
 # ================================================================
 
+def _prepare_analysis_inputs(
+    repo, data_dir: Path, symbol: str,
+) -> tuple[pl.DataFrame, dict | None, float | None, dict[str, list[dict]], str]:
+    """同步数据装配: K 线 + 价位计算 + 财务全表。
+
+    供 analyze_stock_stream 经 asyncio.to_thread 调用 —— 这些是 parquet 全表读
+    加指标计算的同步重 IO, 不能直接跑在事件循环上。
+    """
+    df = _load_kline(repo, symbol)
+    if df.is_empty():
+        return df, None, None, {}, "stock"
+    levels = compute_levels(df)
+    close = float(df.tail(1)["close"][0]) if "close" in df.columns else None
+    # 财务(辅助)。ETF/指数无公司报表, 跳过扫描, 由提示词走对应常态文案。
+    asset_type = repo.resolve_asset_type(symbol)
+    fins = {} if asset_type in {"etf", "index"} else _load_financials(data_dir, symbol)
+    return df, levels, close, fins, asset_type
+
+
 async def analyze_stock_stream(
     repo,
     data_dir: Path,
@@ -329,22 +349,16 @@ async def analyze_stock_stream(
       {"type":"error","message":"..."}
       {"type":"done"}
     """
-    # 1. 加载 K 线
-    df = _load_kline(repo, symbol)
+    # 1-3. 数据装配 (K 线 / 价位 / 财务) 在工作线程执行, 首帧前不阻塞事件循环
+    df, levels, close, fins, asset_type = await asyncio.to_thread(
+        _prepare_analysis_inputs, repo, data_dir, symbol,
+    )
     if df.is_empty():
         yield json.dumps({
             "type": "error",
             "message": f"标的 {symbol} 暂无日 K 数据,请先同步",
         }, ensure_ascii=False)
         return
-
-    # 2. 价位计算(基于 K 线)
-    levels = compute_levels(df)
-    close = float(df.tail(1)["close"][0]) if "close" in df.columns else None
-
-    # 3. 财务(辅助)。ETF/指数无公司报表, 跳过扫描, 由提示词走对应常态文案。
-    asset_type = repo.resolve_asset_type(symbol)
-    fins = {} if asset_type in {"etf", "index"} else _load_financials(data_dir, symbol)
 
     # 4. meta
     yield json.dumps({

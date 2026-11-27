@@ -76,6 +76,7 @@ def _compress_on(pref_key: str) -> bool:
     _getters = {
         "minute_batch_compress": _prefs.get_minute_batch_compress,
         "daily_batch_compress": _prefs.get_daily_batch_compress,
+        "screener_cached_compress": _prefs.get_screener_cached_compress,
     }
     getter = _getters.get(pref_key)
     if getter is None:

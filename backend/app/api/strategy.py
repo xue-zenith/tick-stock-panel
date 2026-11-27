@@ -5,10 +5,12 @@
 from __future__ import annotations
 
 import ast
+import copy
 import json
 import logging
 import math
 import re
+import time
 from dataclasses import asdict
 from datetime import date
 from pathlib import Path
@@ -376,6 +378,7 @@ def run_strategy(req: RunRequest, request: Request):
     engine = _get_engine(request)
     _get_public_strategy(engine, req.strategy_id)
     data_dir = _data_dir(request)
+    repo = request.app.state.repo
 
     # 读取用户覆盖配置
     overrides = strategy_config.load_override(data_dir, req.strategy_id)
@@ -395,26 +398,50 @@ def run_strategy(req: RunRequest, request: Request):
     if not as_of:
         raise HTTPException(status_code=400, detail="无可用数据日期")
 
+    from app.services import screener_work, strategy_run_queue
+    from app.services.screener import ScreenerService
+
+    svc = ScreenerService(repo, asset_type=req.asset_type)
     try:
-        from app.services.screener import ScreenerService
-        svc = ScreenerService(request.app.state.repo, asset_type=req.asset_type)
-        context = svc.build_strategy_context(
-            engine,
-            as_of,
-            [req.strategy_id],
-            timeframe=req.timeframe,
-            params_map={req.strategy_id: params},
-            overrides_map={req.strategy_id: overrides or {}},
+        # 与 /run_preset 同一执行机制 (单飞去重 + 队列执行槽): 相同请求搭车
+        # 在途计算, 与 run_all 互斥共享矩阵, 不再绕开机制各算各的。
+        # 新鲜度守卫以「已保存配置」为期望值 —— 请求 params 是临时覆盖,
+        # 不参与 identity (与 run_preset 同口径), 改进 dedup 键。
+        identity = screener_work.identity_for_inputs(
+            repo, engine, req.asset_type, {req.strategy_id: overrides}, normalized_inputs=True,
         )
-        result = engine.run(
-            req.strategy_id,
-            context,
-            pool=req.pool,
-            params=params,
-            overrides=overrides or None,
+        key = (
+            str(as_of), identity,
+            screener_work.source_version(repo, req.asset_type, req.timeframe, as_of),
+            screener_work.digest({
+                "strategy_id": req.strategy_id, "params": params, "pool": req.pool,
+                "timeframe": req.timeframe,
+            }),
         )
+
+        def compute():
+            with strategy_run_queue.MANAGER.execution():
+                context = svc.build_strategy_context(
+                    engine,
+                    as_of,
+                    [req.strategy_id],
+                    timeframe=req.timeframe,
+                    params_map={req.strategy_id: params},
+                    overrides_map={req.strategy_id: overrides or {}},
+                )
+                result = engine.run(
+                    req.strategy_id,
+                    context,
+                    pool=req.pool,
+                    params=params,
+                    overrides=overrides or None,
+                )
+                screener_work.assert_current(repo, engine, req.asset_type, identity)
+                return result
+
+        result = copy.deepcopy(screener_work.single_work.run(key, compute))
     except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(status_code=404 if "unknown strategy" in str(e) else 400, detail=str(e)) from e
 
     return _safe(asdict(result))
 
@@ -432,6 +459,10 @@ def run_all(req: RunAllRequest, request: Request):
     if not as_of:
         return {"as_of": None, "results": {}}
 
+    from app.api.screener import _run_all_progressive
+    from app.services.screener import ScreenerService
+
+    svc = ScreenerService(request.app.state.repo, asset_type=req.asset_type)
     all_overrides = strategy_config.list_overrides(data_dir)
     strategy_ids = [
         meta["id"]
@@ -440,29 +471,36 @@ def run_all(req: RunAllRequest, request: Request):
         and req.asset_type in meta.get("asset_types", ["stock"])
         and req.timeframe in meta.get("timeframes", ["1d"])
     ]
-    from app.services.screener import ScreenerService
-    svc = ScreenerService(request.app.state.repo, asset_type=req.asset_type)
     params_map = {
         sid: dict((all_overrides.get(sid) or {}).get("params") or {})
         for sid in strategy_ids
     }
-    context = svc.build_strategy_context(
-        engine,
-        as_of,
-        strategy_ids,
+    # 委托 screener run_all 的单飞队列 (按耗时排序、相同请求搭车、结果落盘缓存),
+    # 不再绕开机制重复全量计算。first_return 取极大值保持本端点「同步等全部算完」
+    # 的既有语义; 响应投影回旧形状 {as_of, results: {sid: {total, as_of}}}。
+    snap = _run_all_progressive(
+        repo=request.app.state.repo,
+        engine=engine,
+        svc=svc,
+        as_of=as_of,
+        asset_type=req.asset_type,
         timeframe=req.timeframe,
+        all_ids=strategy_ids,
         params_map=params_map,
         overrides_map={sid: all_overrides.get(sid, {}) for sid in strategy_ids},
+        first_return_s=24 * 3600.0,
+        t_total=time.perf_counter(),
     )
-    results: dict[str, dict] = {}
-    for sid, result in engine.run_all(
-        context,
-        params_map=params_map,
-        overrides_map={sid: all_overrides.get(sid, {}) for sid in strategy_ids},
-        strategy_ids=strategy_ids,
-    ).items():
-        results[sid] = {"total": result.total, "as_of": str(as_of)}
-
+    results = {
+        sid: {"total": payload["total"], "as_of": payload["as_of"]}
+        for sid, payload in (snap.get("results") or {}).items()
+        if isinstance(payload, dict) and "total" in payload
+    }
+    errors = snap.get("errors") or {}
+    if errors:
+        raise HTTPException(status_code=500, detail="; ".join(
+            f"{sid}: {msg}" for sid, msg in list(errors.items())[:3]
+        ))
     return {"as_of": str(as_of), "results": results}
 
 

@@ -27,6 +27,31 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/watchlist", tags=["watchlist"])
 
+# 自选列表 ext 列的 DataFrame 读盘缓存 (签名模式与 screener._load_ext_value_maps
+# 一致): /enriched 在行情轮询期间被高频调用, 每个 ext 列每次请求都整表重读
+# parquet; 按 (config, 底层文件签名) memoize, 文件重写 (mtime 变化) 自动失效。
+# polars DataFrame 只做 collapse/select/join 等非变操作, 共享同一帧安全。
+_ext_df_cache: dict[tuple[str, str], tuple[tuple, pl.DataFrame]] = {}
+_EXT_DF_CACHE_MAX = 16
+
+
+def _read_ext_dataframe_cached(cfg, data_dir) -> pl.DataFrame:
+    from app.api.ext_data import _read_ext_dataframe
+    from app.api.screener import _ext_parquet_signature
+
+    sig = _ext_parquet_signature(cfg, data_dir)
+    key = (str(cfg.id), str(data_dir))
+    cached = _ext_df_cache.get(key)
+    if cached is not None and sig is not None and cached[0] == sig:
+        return cached[1]
+    ext_df, _ = _read_ext_dataframe(cfg, data_dir)
+    if sig is not None:
+        if len(_ext_df_cache) >= _EXT_DF_CACHE_MAX:
+            _ext_df_cache.clear()
+        _ext_df_cache[key] = (sig, ext_df)
+    return ext_df
+
+
 _MAX_IMPORT_IMAGE_BYTES = 12 * 1024 * 1024  # 12MB
 _IMPORT_IMAGE_TYPES = {
     "image/jpeg",
@@ -668,7 +693,6 @@ def watchlist_enriched(
     if ext_specs:
         db = repo.store.db
         data_dir = repo.store.data_dir
-        from app.api.ext_data import _read_ext_dataframe
         from app.services.ext_data import ExtConfigStore, collapse_ext_rows_at
 
         ext_store = ExtConfigStore(data_dir)
@@ -681,7 +705,7 @@ def watchlist_enriched(
                 # 扩展时序数据必须只取最新分区；否则一个 symbol 会按历史分区数被 JOIN 放大。
                 cfg = configs.get(config_id)
                 if cfg:
-                    ext_df, _ = _read_ext_dataframe(cfg, data_dir)
+                    ext_df = _read_ext_dataframe_cached(cfg, data_dir)
                 else:
                     ext_df = pl.from_arrow(db.query(
                         f"SELECT symbol, {quote_ident(field_name)} FROM {view_name}"
@@ -700,7 +724,7 @@ def watchlist_enriched(
                 cfg = configs.get(config_id)
                 if cfg:
                     try:
-                        ext_df, _ = _read_ext_dataframe(cfg, data_dir)
+                        ext_df = _read_ext_dataframe_cached(cfg, data_dir)
                         if not ext_df.is_empty() and "symbol" in ext_df.columns and field_name in ext_df.columns:
                             ext_df = (
                                 ext_df
