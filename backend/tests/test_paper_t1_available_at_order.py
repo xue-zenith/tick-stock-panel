@@ -68,8 +68,11 @@ def test_sell_next_day_after_settle_fill(tmp_path, monkeypatch):
     monkeypatch.setattr(paper, "cn_today", lambda: DAY)
     _write_daily(tmp_path, [(DAY - timedelta(days=1), 10.0, 10.0), (DAY, 10.2, 10.8)])
     paper.create_account(tmp_path, 1_000_000)
-    _, err = paper.create_order(tmp_path, SYM, "buy", qty=100, order_type="close", ref_price=10.0)
+    order, err = paper.create_order(tmp_path, SYM, "buy", qty=100, order_type="close", ref_price=10.0)
     assert err is None
+    # created_at 默认是真实今天; 固定到 DAY 收盘前, 否则结算会把这张单判成未来订单
+    order["created_at"] = f"{DAY.isoformat()}T14:00:00+08:00"
+    paper.save_order(tmp_path, order)
     assert paper.settle_day(tmp_path, DAY.isoformat())["filled"] == 1
     monkeypatch.setattr(paper, "cn_today", lambda: DAY + timedelta(days=1))
     sell, err = paper.create_order(tmp_path, SYM, "sell", qty=100)

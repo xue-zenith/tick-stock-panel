@@ -765,8 +765,16 @@ def run_now(
     try:
         emit("paper_settle", 94, "模拟盘结算…")
         from app.strategy import paper as paper_trading
+        # 断点续跑: 上一轮管道可能因日K同步硬失败而未走到本阶段, 那一天的定版净值与
+        # 顺延单撮合就此永久缺失。先把各账户遗漏的交易日按升序补上, 再结算今天。
+        # 历史日不接 strategy_engine —— 风控平仓是当日的职责, 补算不该补生成订单。
+        missed = paper_trading.settle_missed_days(repo.store.data_dir, today.isoformat())
+        if missed.get("filled") or missed.get("expired"):
+            logger.info("paper_settle 补算: %s", missed)
         # 逐账户结算 (账户间订单/台账隔离), 汇总合并供日志与结果展示
-        totals = {"filled": 0, "expired": 0, "corp_actions": 0, "nav": None, "accounts": []}
+        totals = {"filled": missed.get("filled", 0), "expired": missed.get("expired", 0),
+                  "corp_actions": missed.get("corp_actions", 0), "nav": None,
+                  "days": missed.get("days", []), "accounts": []}
         # 策略引擎: 注入 settle_day 以启用风控平仓 (止损/到期)
         strategy_engine = getattr(_get_app_state() or object(), "strategy_engine", None)
         for acc_id in paper_trading.list_account_ids(repo.store.data_dir):
@@ -781,6 +789,12 @@ def run_now(
                 totals["nav"] = s["nav"]
             totals["accounts"].append({"account": acc_id, **{k: s.get(k) for k in ("filled", "expired", "corp_actions")}})
         paper_summary = totals
+        # 中间空洞 (多日停机后又有新净值落盘) 只补净值, 不动交易: 那些日期不能重跑
+        # 结算, 但净值可按台账前缀精确重建 —— 否则净值曲线永久留缺口。
+        holes = paper_trading.fill_nav_holes(repo.store.data_dir, today=today.isoformat())
+        if holes.get("written"):
+            logger.info("paper nav 空洞回填: %d 行 / %d 账户", holes["written"], len(holes["accounts"]))
+            totals["nav_holes"] = holes["written"]
         if paper_summary.get("filled") or paper_summary.get("corp_actions"):
             logger.info("paper_settle: %s", paper_summary)
         # 结算成交留痕 (V3): next_open/close 单的成交发生在盘后管道内, 盘中钩子
@@ -788,10 +802,13 @@ def run_now(
         if totals["filled"]:
             try:
                 from app.services import alert_store
+                # 补算的历史日成交同样要留痕, 否则监控中心只看得到今天那批。
+                settle_days = sorted({*totals.get("days", []), today.isoformat()})
                 settle_events = []
                 for acc_id in paper_trading.list_account_ids(repo.store.data_dir):
-                    settle_events.extend(paper_trading.day_fill_events(
-                        repo.store.data_dir, today.isoformat(), account_id=acc_id))
+                    for day in settle_days:
+                        settle_events.extend(paper_trading.day_fill_events(
+                            repo.store.data_dir, day, account_id=acc_id))
                 if settle_events:
                     alert_store.append_many(repo.store.data_dir, settle_events)
             except Exception as e:  # noqa: BLE001
@@ -1081,6 +1098,30 @@ def _run_tracked(fn, job_label: str) -> bool:
     finally:
         release_run_slot(job_id)
     return succeeded
+
+
+def settle_paper_catch_up(repo) -> dict:
+    """补结算模拟盘漏掉的交易日 (断点续跑), 含「今天」本身。
+
+    管道在 Step 1/1.5/2 硬失败时 Step 2.8 根本不会执行。原先这里只补「严格早于今天」
+    的日期, 于是当日崩溃的那一天既不会被本次兜底补上, 也等不到下一次调度
+    (2026-11-25 实证: 管道 ConnectError, 36 小时后 nav 仍停在 11-24)。
+    include_today=True 让当天只要是收盘口径的日K也一并补上; 管道正常结算过时,
+    各账户最新净值日已是今天, 找不到待补日期, 仍是空操作。
+    """
+    from app.strategy import paper as paper_trading
+
+    try:
+        result = paper_trading.settle_missed_days(
+            repo.store.data_dir, cn_today().isoformat(), include_today=True,
+        )
+        holes = paper_trading.fill_nav_holes(repo.store.data_dir, today=cn_today().isoformat())
+        if holes.get("written"):
+            result["nav_holes"] = holes["written"]
+        return result
+    except Exception as e:  # noqa: BLE001
+        logger.warning("paper settle 补算失败 (soft): %s", e)
+        return {}
 
 
 def _scheduled_pipeline_task(pipeline_fn) -> None:
@@ -1378,6 +1419,14 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
                     result = run_now(repo, capset_live, on_progress=on_progress)
             else:
                 result = run_now(repo, capset_live, on_progress=on_progress)
+        except Exception:
+            # 硬失败 (如日K同步 ReadTimeout) 会让 run_now 在 Step 2.8 之前中断, 模拟盘
+            # 当晚的顺延单撮合与定版净值就此丢失。这里用已落盘的收盘日K独立补一次,
+            # 再原样上抛 —— 任务终态仍如实标记 failed, 但模拟盘账务不会永久断档。
+            catch_up = settle_paper_catch_up(repo)
+            if catch_up.get("filled") or catch_up.get("expired"):
+                logger.info("paper settle 补算(管道失败兜底): %s", catch_up)
+            raise
         finally:
             # 即便有阶段软失败(run_now 末尾抛 PipelineStageError), 已落盘的日K/enriched
             # 仍需刷进内存缓存, 否则 live_agg 基准列停留在旧交易日。放 finally 保证部分
@@ -1392,6 +1441,56 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
                             timezone="Asia/Shanghai"),
         id="daily_pipeline",
         misfire_grace_time=3600,
+        replace_existing=True,
+    )
+
+    # 模拟盘结算兜底: 独立于盘后管道成败。管道在 Step 1 就崩(如日K源连不上)时
+    # Step 2.8 根本到不了, 当天的顺延单撮合与定版净值就永久缺失 (2026-11-25 实证)。
+    # 排在管道之后 2 小时: 给正常管道留足同步时间, 且避开写 parquet 的竞态窗口;
+    # 若此刻仍有数据任务在跑(慢带宽下管道超时), 直接跳过, 交给下一次调度。
+    settle_minutes = sched["hour"] * 60 + sched["minute"] + 120
+    if settle_minutes >= 24 * 60:
+        settle_hour, settle_minute = 23, 59
+    else:
+        settle_hour, settle_minute = divmod(settle_minutes, 60)
+
+    def _paper_settle_guard():
+        from app.services.pipeline_jobs import (
+            job_store,
+            release_run_slot,
+            try_acquire_run_slot,
+        )
+        if job_store.active_id() is not None:
+            logger.info("paper_settle_guard 跳过: 数据任务仍在运行")
+            return
+        # 重任务执行槽: 与 _run_tracked 同一纪律。仅查 active_id 存在 TOCTOU
+        # 窗口 —— 检查通过后用户立即手动启动同步, 结算读会与管道的分区写并发。
+        # 拿不到槽即跳过, 交给下一次调度 (misfire 窗口内仍会补)。
+        if not try_acquire_run_slot("paper_settle_guard"):
+            logger.info("paper_settle_guard 跳过: 重任务执行槽被占用")
+            return
+        try:
+            app_state = _get_app_state()
+            repo = getattr(app_state, "repo", None) if app_state else None
+            if repo is None:
+                return
+            result = settle_paper_catch_up(repo)
+            if result.get("filled") or result.get("expired") or result.get("nav_holes"):
+                logger.info(
+                    "paper_settle_guard: filled=%s expired=%s days=%s holes=%s",
+                    result.get("filled"), result.get("expired"),
+                    result.get("days"), result.get("nav_holes"),
+                )
+        finally:
+            release_run_slot("paper_settle_guard")
+
+    scheduler.add_job(
+        _paper_settle_guard,
+        trigger=CronTrigger(day_of_week="mon-fri",
+                            hour=settle_hour, minute=settle_minute,
+                            timezone="Asia/Shanghai"),
+        id="paper_settle_guard",
+        misfire_grace_time=6 * 3600,   # 睡眠/短时停机唤醒后仍补
         replace_existing=True,
     )
 

@@ -1472,6 +1472,8 @@ export interface PaperHolding {
   pnl: number
   pnl_pct: number
   available_qty: number
+  /** 估值来源 (后端增量, 旧响应可缺): live 实时快照 / close 最新收盘 / cost 成本兜底 */
+  price_source?: 'live' | 'close' | 'cost'
 }
 
 export interface PaperNavItem {

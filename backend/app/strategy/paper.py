@@ -28,13 +28,18 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import shutil
 import threading
+import time
 import uuid
+from collections import OrderedDict
+from copy import deepcopy
 from datetime import date as _date
 from datetime import datetime
 from datetime import time as _time
+from datetime import timedelta as _timedelta
 from pathlib import Path
 
 import polars as pl
@@ -65,6 +70,19 @@ DEFAULT_ACCOUNT_ID = "default"
 _ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 _MIGRATION_DONE = False
+_ORDER_CACHE_LOCK = threading.Lock()
+_ORDER_CACHE: OrderedDict[tuple[str, str], tuple[int, list[dict]]] = OrderedDict()
+_ORDER_CACHE_MAX_ACCOUNTS = 128
+
+# 最近收盘价缓存: 估值回退价 (overview 缺实时快照时用), 全账户共享。
+# 键 = (data_dir, asset_type); 值 = (分区指纹, {symbol: close}, 到期 monotonic)。
+# 指纹含最新分区名 + 分区数 + 分区内文件最新 mtime, 任一分区被改写即失效,
+# 因此日K落盘后第一次估值就会重新扫描 (校验本身只 stat 目录项, 实测 2.6ms)。
+_LAST_CLOSE_LOCK = threading.Lock()
+_LAST_CLOSE_CACHE: dict[
+    tuple[str, str], tuple[tuple[str, int, int], dict[str, float], float]
+] = {}
+_LAST_CLOSE_TTL_S = 300.0
 
 
 # ── 路径与账户目录 ──────────────────────────────────────
@@ -199,7 +217,13 @@ def save_account(data_dir: Path, acc: dict, account_id: str = DEFAULT_ACCOUNT_ID
 
 
 def list_account_ids(data_dir: Path) -> list[str]:
-    """全部账户 id (按创建时间; 供钩子/结算遍历)。"""
+    """全部账户 id (按创建时间; 供钩子/结算遍历)。
+
+    目录名与 account.json 的 id 可能不一致 (账户曾被改名或复制), 同一 id 会在
+    多个目录各有一份 account.json。这里按 id 去重并保留目录名与 id 一致的那份:
+    读写都按目录名定位 (_root), 只有目录名 == id 的才是真正可用的账户,
+    另一份读出来的数据会指向同一目录, 造成重复行/重复结算。
+    """
     base = accounts_base(data_dir)
     if not base.exists():
         return []
@@ -207,10 +231,23 @@ def list_account_ids(data_dir: Path) -> list[str]:
     for p in base.glob("*/account.json"):
         try:
             acc = json.loads(p.read_text(encoding="utf-8"))
-            out.append((acc.get("created_at", ""), acc.get("id", p.parent.name)))
         except Exception:  # noqa: BLE001
             continue
-    return [aid for _, aid in sorted(out)]
+        dir_name = p.parent.name
+        acc_id = acc.get("id", dir_name)
+        if not isinstance(acc_id, str) or not acc_id:
+            continue
+        # 排序键: 目录名与 id 一致优先 (0), 否则靠后; 同优先级按创建时间
+        matches_dir = 0 if acc_id == dir_name else 1
+        out.append((f"{matches_dir}\x00{acc.get('created_at', '')}", acc_id))
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for _, acc_id in sorted(out):
+        if acc_id in seen:
+            continue
+        seen.add(acc_id)
+        ordered.append(acc_id)
+    return ordered
 
 
 def list_accounts(data_dir: Path) -> list[dict]:
@@ -285,6 +322,7 @@ def delete_account(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID, *, forc
         root = accounts_base(data_dir) / validate_account_id(account_id)
         if root.exists():
             shutil.rmtree(root)
+        _invalidate_orders_cache(data_dir, account_id)
         return {"holdings": holdings, "pending_orders": pending}, None
 
 
@@ -341,18 +379,52 @@ def qty_from_amount(amount: float, ref_price: float) -> int:
 
 # ── 订单 ────────────────────────────────────────────────
 def load_orders(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[dict]:
+    order_dir = _orders_dir(data_dir, account_id)
+    key = (str(Path(data_dir).resolve()), account_id)
+    try:
+        signature = order_dir.stat().st_mtime_ns
+    except OSError:
+        signature = -1
+    with _ORDER_CACHE_LOCK:
+        cached = _ORDER_CACHE.get(key)
+        if cached is not None and cached[0] == signature:
+            _ORDER_CACHE.move_to_end(key)
+            cached_orders = cached[1]
+        else:
+            cached_orders = None
+    if cached_orders is not None:
+        return deepcopy(cached_orders)
+
     out: list[dict] = []
-    for f in sorted(_orders_dir(data_dir, account_id).glob("order_*.json")):
+    for f in sorted(order_dir.glob("order_*.json")):
         try:
             out.append(json.loads(f.read_text(encoding="utf-8")))
         except Exception as e:  # noqa: BLE001
             logger.warning("paper order load failed %s: %s", f.name, e)
+    try:
+        after_read_signature = order_dir.stat().st_mtime_ns
+    except OSError:
+        after_read_signature = -1
+    if signature == after_read_signature:
+        cached_snapshot = deepcopy(out)
+        with _ORDER_CACHE_LOCK:
+            _ORDER_CACHE[key] = (signature, cached_snapshot)
+            _ORDER_CACHE.move_to_end(key)
+            while len(_ORDER_CACHE) > _ORDER_CACHE_MAX_ACCOUNTS:
+                _ORDER_CACHE.popitem(last=False)
     return out
 
 
 def save_order(data_dir: Path, order: dict, account_id: str = DEFAULT_ACCOUNT_ID) -> None:
     p = _orders_dir(data_dir, account_id) / f"{order['id']}.json"
     atomic_write_text(p, json.dumps(order, ensure_ascii=False, indent=2))
+    _invalidate_orders_cache(data_dir, account_id)
+
+
+def _invalidate_orders_cache(data_dir: Path, account_id: str) -> None:
+    key = (str(Path(data_dir).resolve()), account_id)
+    with _ORDER_CACHE_LOCK:
+        _ORDER_CACHE.pop(key, None)
 
 
 def get_order(data_dir: Path, order_id: str, account_id: str = DEFAULT_ACCOUNT_ID) -> dict | None:
@@ -651,7 +723,15 @@ def rebuild_positions(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> d
 
 
 # ── 撮合 ────────────────────────────────────────────────
-def _fill_order(data_dir: Path, order: dict, raw_price: float, day: str, account_id: str = DEFAULT_ACCOUNT_ID) -> dict | None:
+def _fill_order(
+    data_dir: Path,
+    order: dict,
+    raw_price: float,
+    day: str,
+    account_id: str = DEFAULT_ACCOUNT_ID,
+    *,
+    orders_snapshot: list[dict] | None = None,
+) -> dict | None:
     """按指定 raw 价成交一笔订单 (费用/滑点/资金与持仓校验), 返回 fill 或 None。
 
     调用方持锁。涨跌停按账户 queue_limit_orders 开关: 关 → expired 留痕;
@@ -682,9 +762,10 @@ def _fill_order(data_dir: Path, order: dict, raw_price: float, day: str, account
         # 资金占用兜底: 只计入 created_at 早于本单的其他 pending 买入 (先到先得,
         # 早单优先成交, 晚单不占早单的额度) — 防止多张 pending 买入各自通过预检、
         # 成交时逐张扣现金而穿透。
+        current_orders = orders_snapshot if orders_snapshot is not None else load_orders(data_dir, account_id)
         earlier_cash = sum(
             int(o["qty"]) * float(o["ref_price"] or 0)
-            for o in load_orders(data_dir, account_id)
+            for o in current_orders
             if o["status"] == "pending" and o["side"] == "buy"
             and o["id"] != order["id"]
             and _order_sort_key(o) < _order_sort_key(order)
@@ -700,8 +781,9 @@ def _fill_order(data_dir: Path, order: dict, raw_price: float, day: str, account
             return None
         # 超卖防护 (撮合侧兜底): 只计入 created_at 早于本单的其他 pending 卖出 —
         # 先到先得, 早单优先成交; 剩余额度不足则本单拒 (而非成交出负持仓)。
+        current_orders = orders_snapshot if orders_snapshot is not None else load_orders(data_dir, account_id)
         pending_sell = sum(
-            int(o["qty"]) for o in load_orders(data_dir, account_id)
+            int(o["qty"]) for o in current_orders
             if o["status"] == "pending" and o["side"] == "sell" and o["symbol"] == symbol
             and o["id"] != order["id"]
             and _order_sort_key(o) < _order_sort_key(order)
@@ -774,6 +856,9 @@ def _expire(data_dir: Path, order: dict, reason: str, account_id: str = DEFAULT_
 
 def _queue_or_expire(data_dir: Path, order: dict, acc: dict, reason: str, account_id: str = DEFAULT_ACCOUNT_ID) -> None:
     """涨跌停拒单处理: 排队开启 → 转 next_open 次日重试 (计顺延, 超限过期); 关 → 过期。"""
+    if order.get("strategy_id") == "short_blade":
+        _expire(data_dir, order, f"{reason}; 短刀分钟单不转次日开盘成交", account_id)
+        return
     postponed = int(order.get("postponed", 0))
     if acc.get("queue_limit_orders"):
         if postponed < MAX_POSTPONE_DAYS:
@@ -831,15 +916,19 @@ def evaluate_intraday(data_dir: Path, snapshot: dict[str, float], account_id: st
     events: list[dict] = []
     with PAPER_LOCK:
         today = cn_today().isoformat()
+        orders_snapshot = load_orders(data_dir, account_id)
         pending_orders = sorted(
-            (o for o in load_orders(data_dir, account_id) if o["status"] == "pending" and o["order_type"] == "market"),
+            (o for o in orders_snapshot if o["status"] == "pending" and o["order_type"] == "market"),
             key=_order_sort_key,
         )
         for order in pending_orders:
             price = snapshot.get(order["symbol"])
             if price is None or price <= 0:
                 continue  # 无快照顺延
-            fill = _fill_order(data_dir, order, float(price), today, account_id)
+            fill = _fill_order(
+                data_dir, order, float(price), today, account_id,
+                orders_snapshot=orders_snapshot,
+            )
             if fill is not None:
                 events.append(_fill_event(fill, account_id))
     return events
@@ -851,44 +940,104 @@ def _daily_path(data_dir: Path, asset_type: str) -> Path:
     return data_dir / sub
 
 
+# 单日行情缓存: 结算每笔单都要读「当日 bar + 昨收」, 原先每单都扫全库
+# (实测 read_daily_bar 16.4ms / _prev_close 21.2ms, 55 笔单 ≈ 2.1s)。
+# 只读 date=D/part.parquet 仅 1.5ms, 再按整日字典缓存后单笔摊薄到微秒级。
+# 键含分区文件 mtime, 日K落盘覆写后自动失效。
+_DAY_BARS_LOCK = threading.Lock()
+_DAY_BARS_CACHE: OrderedDict[
+    tuple[str, str, str], tuple[int, dict[str, tuple[float, float]]]
+] = OrderedDict()
+_DAY_BARS_MAX_KEYS = 128
+_DAY_LIST_LOCK = threading.Lock()
+_DAY_LIST_CACHE: dict[tuple[str, str], tuple[int, list[str]]] = {}
+# 昨收最多回溯的交易日数: 超过视为退市/长期停牌, 返回 None (跳过涨跌停检查,
+# 与「无上日收盘则跳过检查」的既有口径一致), 避免为极少数标的扫完整历史。
+_PREV_CLOSE_MAX_LOOKBACK = 30
+
+
+def _daily_partition_days(data_dir: Path, asset_type: str) -> list[str]:
+    """该资产类型全部 date= 分区名 (升序), 按目录 mtime 缓存。"""
+    base = _daily_path(data_dir, asset_type)
+    if not base.exists():
+        return []
+    try:
+        signature = base.stat().st_mtime_ns
+    except OSError:
+        return []
+    key = (str(Path(data_dir).resolve()), asset_type)
+    with _DAY_LIST_LOCK:
+        cached = _DAY_LIST_CACHE.get(key)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+    days = sorted(
+        p.name[len("date="):]
+        for p in base.iterdir()
+        if p.name.startswith("date=") and p.is_dir()
+    )
+    with _DAY_LIST_LOCK:
+        _DAY_LIST_CACHE[key] = (signature, days)
+    return days
+
+
+def _day_bars(data_dir: Path, asset_type: str, day: str) -> dict[str, tuple[float, float]]:
+    """某日全部标的 (open, close); 只读 date=day 分区, 按分区文件 mtime 缓存。"""
+    part = _daily_path(data_dir, asset_type) / f"date={day}"
+    files = sorted(part.glob("*.parquet"))
+    if not files:
+        return {}
+    try:
+        signature = max(f.stat().st_mtime_ns for f in files)
+    except OSError:
+        return {}
+    key = (str(Path(data_dir).resolve()), asset_type, day)
+    with _DAY_BARS_LOCK:
+        cached = _DAY_BARS_CACHE.get(key)
+        if cached is not None and cached[0] == signature:
+            _DAY_BARS_CACHE.move_to_end(key)
+            return cached[1]
+    try:
+        df = pl.read_parquet([str(f) for f in files], columns=["symbol", "open", "close"])
+    except Exception as e:  # noqa: BLE001
+        logger.warning("paper day bars read failed %s %s: %s", asset_type, day, e)
+        return {}
+    bars = {
+        str(s): (float(o), float(c))
+        for s, o, c in zip(
+            df["symbol"].to_list(), df["open"].to_list(), df["close"].to_list(), strict=False,
+        )
+        if o is not None and c is not None
+    }
+    with _DAY_BARS_LOCK:
+        _DAY_BARS_CACHE[key] = (signature, bars)
+        _DAY_BARS_CACHE.move_to_end(key)
+        while len(_DAY_BARS_CACHE) > _DAY_BARS_MAX_KEYS:
+            _DAY_BARS_CACHE.popitem(last=False)
+    return bars
+
+
 def read_daily_bar(data_dir: Path, symbol: str, asset_type: str, day: str) -> dict | None:
     """读某标的某日 raw OHLC (不复权); 无数据返回 None。"""
-    base = _daily_path(data_dir, asset_type)
-    base / f"date={day}"
-    try:
-        df = (
-            scan_daily_parquet((base / "**" / "*.parquet").as_posix())
-            .filter((pl.col("symbol") == symbol) & (pl.col("date") == _date.fromisoformat(day)))
-            .select(["open", "close"])
-            .collect()
-        )
-    except Exception as e:  # noqa: BLE001
-        logger.warning("paper read_daily_bar failed %s %s: %s", symbol, day, e)
+    bar = _day_bars(data_dir, asset_type, day).get(symbol)
+    if bar is None:
         return None
-    if df.is_empty():
-        return None
-    return {"open": float(df["open"][0]), "close": float(df["close"][0])}
+    return {"open": bar[0], "close": bar[1]}
 
 
 def _prev_close(data_dir: Path, symbol: str, asset_type: str, day: str) -> float | None:
-    """day 之前最近一个有数据的交易日 raw close (严格 < day, 按日期排序取最后)。"""
-    base = _daily_path(data_dir, asset_type)
-    if not base.exists():
-        return None
-    try:
-        df = (
-            scan_daily_parquet((base / "**" / "*.parquet").as_posix())
-            .filter((pl.col("symbol") == symbol) & (pl.col("date") < _date.fromisoformat(day)))
-            .sort("date")
-            .select(pl.col("close").last())
-            .collect()
-        )
-    except Exception as e:  # noqa: BLE001
-        logger.warning("paper prev_close failed %s: %s", symbol, e)
-        return None
-    if df.is_empty() or df["close"][0] is None:
-        return None
-    return float(df["close"][0])
+    """day 之前最近一个有数据的交易日 raw close (不复权, 空仓/停牌则继续往前)。"""
+    days = _daily_partition_days(data_dir, asset_type)
+    looked = 0
+    for d in reversed(days):
+        if d >= day:
+            continue
+        if looked >= _PREV_CLOSE_MAX_LOOKBACK:
+            return None
+        looked += 1
+        bar = _day_bars(data_dir, asset_type, d).get(symbol)
+        if bar is not None:
+            return bar[1]
+    return None
 
 
 def _index_close(data_dir: Path, day: str) -> float | None:
@@ -940,6 +1089,9 @@ def _placed_after_price_time(order: dict, day: str) -> bool:
     排队发生在同一交易日该时刻之后, 说明这个价格在下单时已经打印过, 按它成交等于
     拿已知价格回填 (次日开盘单的口径是次一交易日 raw_open), 应留到下一交易日结算。
     更早日期的订单不受影响; 时间戳缺失或无法解析时不拦截 (沿用原行为)。
+
+    下单日**晚于** day 也必须拦: 补结算历史日期时, 若把之后才创建的订单按更早那天的
+    价格成交, 就是拿未来信息回填 (时间穿越)。两者都归为「该价格对这张单不可用」。
     """
     stamp = order.get("queued_at") or order.get("created_at")
     try:
@@ -948,8 +1100,11 @@ def _placed_after_price_time(order: dict, day: str) -> bool:
         return False
     if ts.tzinfo is not None:
         ts = ts.astimezone(CN_TZ)
-    if ts.date().isoformat() != day:
-        return False
+    stamp_day = ts.date().isoformat()
+    if stamp_day > day:
+        return True  # 下单日在结算日之后: 未来订单, 禁止用当日价成交
+    if stamp_day != day:
+        return False  # 更早下单: 当日价对该单是未知价, 正常撮合
     price_time = _SESSION_OPEN if order.get("order_type") == "next_open" else _SESSION_CLOSE
     return ts.time() >= price_time
 
@@ -985,11 +1140,25 @@ def settle_day(
                 paper_auto.apply_risk_exits(data_dir, day, account_id, strategy_engine)
             except Exception as e:  # noqa: BLE001
                 logger.warning("paper risk_exits failed (soft): %s", e)
+        orders_snapshot = load_orders(data_dir, account_id)
         pending_orders = sorted(
-            (o for o in load_orders(data_dir, account_id) if o["status"] == "pending"),
+            (o for o in orders_snapshot if o["status"] == "pending"),
             key=_order_sort_key,
         )
         for order in pending_orders:
+            if order.get("strategy_id") == "short_blade":
+                # 专属分钟单只能由后续盘中有效快照撮合。禁止日线 settle_day
+                # 用收盘价兜底成交；入场单收盘仍未成交则过期，隔日退出单保留待撮状态。
+                if order.get("side") == "buy":
+                    _expire(
+                        data_dir, order,
+                        "当日未获后续有效行情快照成交; 禁止日线收盘价替代分钟撮合",
+                        account_id,
+                    )
+                else:
+                    order["reason"] = "等待后续有效盘中行情快照; 持仓仍保留, 禁止日线价格替代撮合"
+                    save_order(data_dir, order, account_id)
+                continue
             bar = read_daily_bar(data_dir, order["symbol"], order.get("asset_type", "stock"), day)
             if bar is None:
                 order["postponed"] = int(order.get("postponed", 0)) + 1
@@ -1006,7 +1175,10 @@ def settle_day(
             # next_open 用开盘价; close 与 market 兜底用收盘价
             raw = bar["open"] if order["order_type"] == "next_open" else bar["close"]
             before = order["status"]
-            if _fill_order(data_dir, order, raw, day, account_id) is not None:
+            if _fill_order(
+                data_dir, order, raw, day, account_id,
+                orders_snapshot=orders_snapshot,
+            ) is not None:
                 summary["filled"] += 1
             elif before == "pending" and order["status"] == "expired":
                 summary["expired"] += 1
@@ -1066,6 +1238,81 @@ def latest_prices_from_daily(data_dir: Path, day: str, account_id: str = DEFAULT
     return out
 
 
+def _daily_partition_signature(base: Path) -> tuple[str, int, int] | None:
+    """日K分区指纹 (最新分区名, 分区数, 分区内文件最新 mtime_ns); 无分区返回 None。
+
+    只 stat 目录项不读 parquet (实测 2.6ms / 273 分区), 用于判断缓存是否失效。
+    """
+    latest: str | None = None
+    count = 0
+    newest = 0
+    try:
+        with os.scandir(base) as entries:
+            for entry in entries:
+                if not entry.name.startswith("date="):
+                    continue
+                count += 1
+                if latest is None or entry.name > latest:
+                    latest = entry.name
+                try:
+                    with os.scandir(entry.path) as files:
+                        for f in files:
+                            mtime = f.stat().st_mtime_ns
+                            if mtime > newest:
+                                newest = mtime
+                except OSError:
+                    continue
+    except OSError:
+        return None
+    if latest is None:
+        return None
+    return (latest, count, newest)
+
+
+def latest_close_prices(data_dir: Path, asset_type: str = "stock") -> dict[str, float]:
+    """各标的最新一根日K的 raw close (估值回退用), 按分区指纹缓存。
+
+    返回 {symbol: close}; 无行情返回空 dict。调用方必须容忍缺 key (停牌/退市/
+    从未有行情的标的), 自行决定缺价时的回退。
+    返回值是缓存内部的只读快照, 调用方不得修改 (全量 5000+ 标的)。
+    """
+    base = _daily_path(data_dir, asset_type)
+    if not base.exists():
+        return {}
+    key = (str(Path(data_dir).resolve()), asset_type)
+    signature = _daily_partition_signature(base)
+    if signature is None:
+        return {}
+    now = time.monotonic()
+    with _LAST_CLOSE_LOCK:
+        cached = _LAST_CLOSE_CACHE.get(key)
+        if cached is not None and cached[0] == signature and cached[2] > now:
+            return cached[1]
+
+    try:
+        df = (
+            scan_daily_parquet((base / "**" / "*.parquet").as_posix())
+            .filter(pl.col("close").is_not_null())
+            .select(["symbol", "date", "close"])
+            .sort(["symbol", "date"])
+            .group_by("symbol", maintain_order=True)
+            .agg(pl.col("close").last())
+            .collect()
+        )
+    except Exception as e:  # noqa: BLE001 — 估值回退是软依赖, 失败降级成本价
+        logger.warning("paper latest_close_prices failed %s: %s", asset_type, e)
+        return {}
+    prices = {str(s): float(c) for s, c in zip(df["symbol"].to_list(), df["close"].to_list(), strict=False)}
+    with _LAST_CLOSE_LOCK:
+        _LAST_CLOSE_CACHE[key] = (signature, prices, now + _LAST_CLOSE_TTL_S)
+    return prices
+
+
+def _invalidate_last_close_cache() -> None:
+    with _LAST_CLOSE_LOCK:
+        _LAST_CLOSE_CACHE.clear()
+
+
 def daily_nav(
     data_dir: Path,
     day: str,
@@ -1118,24 +1365,298 @@ def load_nav(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[dict]
     return out
 
 
+# ── 断点续跑: 补结算遗漏交易日 ──────────────────────────
+SETTLE_LOOKBACK_DAYS = 10  # 补结算回溯窗口 (自然日)
+
+
+def _partition_quote_ts_ms(part: Path) -> int | None:
+    """分区 max(quote_ts) 毫秒; 无该列/无统计/读失败 → None (按历史批次数据)。"""
+    import pyarrow.parquet as pq
+
+    values: list[int] = []
+    for p in sorted(part.glob("*.parquet")):
+        try:
+            meta = pq.read_metadata(p)
+            names = [meta.schema.column(i).name for i in range(meta.num_columns)]
+            if "quote_ts" not in names:
+                return None
+            idx = names.index("quote_ts")
+            for rg in range(meta.num_row_groups):
+                stats = meta.row_group(rg).column(idx).statistics
+                if stats is not None and stats.max is not None:
+                    values.append(int(stats.max))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("paper quote_ts scan failed %s: %s", p, e)
+            return None
+    return max(values) if values else None
+
+
+def _is_settleable_day(data_dir: Path, day: str) -> bool:
+    """day 的股票日K能否用于结算: 分区存在且为收盘口径 (非盘中快照)。
+
+    盘中快照 (11:30 等) 会让结算把没走完的价格当成定版价; 收盘价 15:00 打印, 故
+    quote_ts 早于 15:00 一律判快照。batch 历史数据无 quote_ts, 视为已定稿。
+    """
+    part = _daily_path(data_dir, "stock") / f"date={day}"
+    if not part.is_dir() or not any(part.glob("*.parquet")):
+        return False
+    ts_ms = _partition_quote_ts_ms(part)
+    if ts_ms is None:
+        return True
+    try:
+        ts = datetime.fromtimestamp(ts_ms / 1000, tz=CN_TZ)
+    except (OverflowError, OSError, ValueError):
+        return True
+    return ts.date().isoformat() != day or (ts.hour, ts.minute) >= (15, 0)
+
+
+def settle_missed_days(
+    data_dir: Path,
+    day: str,
+    *,
+    lookback_days: int = SETTLE_LOOKBACK_DAYS,
+    include_today: bool = False,
+    strategy_engine=None,
+) -> dict:
+    """补结算 day 之前 (可选含 day 当日) 遗漏的交易日, 返回补算摘要。
+
+    结算原本只在盘后管道 Step 2.8 对「今天」跑一次。日K同步阶段硬失败 (ReadTimeout
+    等) 会让整轮管道在到达结算前中断, 那天的定版净值和顺延单撮合就此永久缺失 ——
+    挂在 pending 的 next_open/close 单会一直滞留到手工处理 (2026-11-23 实证: 18 笔
+    11-20 建单卡死 5 天; 2026-11-25 实证: 管道 Step 1 ConnectError, 36 小时后 nav 仍停在前一日)。
+
+    include_today: 当日管道崩在结算之前时, 「今天」本身也需要补 —— 否则下一次
+    调度要等到明天, 且当天建单会白等一个交易日。仅当当日日K已是收盘口径才会计入。
+
+    补算范围: 各账户最新已定版净值日之后、day 之前 (含 day), 且日K已落盘为收盘口径
+    的日子, 逐日升序结算。已定版日期不重写 —— daily_nav 用当前持仓估值, 重算历史日
+    会把后来的成交回填到旧日期 (净值序列失真)。
+    strategy_engine 默认不接: 历史日补算不应再生成风控平仓单 (那是当日的职责)。
+    """
+    summary: dict = {"days": [], "accounts": {}, "filled": 0, "expired": 0, "corp_actions": 0}
+    today = _date.fromisoformat(day)
+    earliest = today - _timedelta(days=lookback_days)
+    base = _daily_path(data_dir, "stock")
+    if not base.exists():
+        return summary
+    candidates: list[str] = []
+    with os.scandir(base) as entries:
+        for entry in entries:
+            name = entry.name
+            if not name.startswith("date="):
+                continue
+            raw = name[len("date="):]
+            try:
+                d = _date.fromisoformat(raw)
+            except ValueError:
+                continue
+            upper_ok = d <= today if include_today else d < today
+            if earliest <= d and upper_ok and _is_settleable_day(data_dir, raw):
+                candidates.append(raw)
+    candidates.sort()
+    if not candidates:
+        return summary
+    logger.info("paper settle 补算候选: %s", candidates)
+
+    for account_id in list_account_ids(data_dir):
+        nav_days = [str(n.get("date", "")) for n in load_nav(data_dir, account_id)]
+        if not nav_days:
+            continue  # 无净值历史 (新建账户): 交给当日常规结算, 不回补
+        last = max(nav_days)
+        todo = [d for d in candidates if d > last]
+        if not todo:
+            continue
+        row = {"days": todo, "filled": 0, "expired": 0, "corp_actions": 0}
+        for d in todo:
+            s = settle_day(data_dir, d, account_id=account_id, strategy_engine=strategy_engine)
+            for key in ("filled", "expired", "corp_actions"):
+                row[key] += s.get(key, 0)
+                summary[key] += s.get(key, 0)
+        summary["accounts"][account_id] = row
+        summary["days"] = sorted(set(summary["days"]) | set(todo))
+    return summary
+
+
+# ── 中间空洞: 只补净值, 不重放交易 ──────────────────────
+NAV_HOLE_LOOKBACK_TRADING_DAYS = 60
+
+
+def _daily_closes(data_dir: Path, day: str, asset_type: str = "stock") -> dict[str, float]:
+    """day 分区的全部 raw close (只读当天文件, 不扫全库)。"""
+    files = sorted((_daily_path(data_dir, asset_type) / f"date={day}").glob("*.parquet"))
+    if not files:
+        return {}
+    try:
+        df = (
+            pl.scan_parquet([str(f) for f in files])
+            .select(["symbol", "close"])
+            .collect()
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning("paper daily closes failed %s %s: %s", asset_type, day, e)
+        return {}
+    return {
+        str(s): float(c)
+        for s, c in zip(df["symbol"].to_list(), df["close"].to_list(), strict=False)
+        if c is not None
+    }
+
+
+def _nav_as_of(
+    data_dir: Path,
+    day: str,
+    account_id: str,
+    closes: dict[str, float],
+    fills: list[dict],
+) -> dict:
+    """按「date <= day 的台账前缀」重放, 用 day 收盘价估值 → 该日真实净值。
+
+    补写历史日必须用前缀重放: daily_nav 读的是当前(最新)持仓, 直接拿它估历史日会把
+    之后才发生的成交回填到旧日期上 (净值序列失真)。
+    """
+    prefix = [f for f in fills if str(f.get("date") or "")[:10] <= day]
+    positions, cash = replay_positions(data_dir, fills=prefix, account_id=account_id)
+    mv = 0.0
+    for symbol, pos in positions.items():
+        qty = pos["qty"]
+        if qty <= 0:
+            continue
+        mv += qty * float(closes.get(symbol, pos["avg_cost"]))
+    return {
+        "date": day,
+        "cash": round(float(cash), 2),
+        "mv": round(mv, 2),
+        "nav": round(float(cash) + mv, 2),
+    }
+
+
+def fill_nav_holes(
+    data_dir: Path,
+    *,
+    today: str | None = None,
+    lookback_days: int = NAV_HOLE_LOOKBACK_TRADING_DAYS,
+) -> dict:
+    """补写序列中间空洞日的定版净值。只写 nav 行, 不动订单/成交/持仓。
+
+    settle_missed_days 只能往前接续。一旦多日停机后又有新净值落盘 (11-09~11-12 实证),
+    停机那几天就成了中间空洞 —— 这些日期不能重跑结算 (会把后来的成交回填到旧日期),
+    但净值本身可以精确重建: 现金由 date<=D 的成交前缀重放得出 (与当日已有记录值逐分钱
+    一致), 市值用当日收盘价。
+
+    代价: 空洞日的净值只反映「该日已入账的部分」, 那天本该成交却被拖到次日的单不计入
+    (一天偏差)。交易本身仍落在它实际发生的交易日 —— 回填交易要冲正已入账的成交, 属于
+    改账, 不做。
+
+    只补严格位于该账户首末净值日之间的空洞, 末值日不变, 因此不会与尾部补结算抢跑。
+    """
+    end = _date.fromisoformat(today) if today else cn_today()
+    base = _daily_path(data_dir, "stock")
+    if not base.exists():
+        return {"days": [], "written": 0, "accounts": {}}
+    days = sorted(p.name[len("date="):] for p in base.iterdir() if p.name.startswith("date="))
+    days = [d for d in days if d <= end.isoformat()][-lookback_days:]
+    summary: dict = {"days": [], "written": 0, "accounts": {}}
+    if not days:
+        return summary
+    close_cache: dict[str, dict[str, float]] = {}
+    bench_cache: dict[str, float | None] = {}
+    with PAPER_LOCK:
+        for account_id in list_account_ids(data_dir):
+            nav_days = {str(n.get("date", "")) for n in load_nav(data_dir, account_id)}
+            if not nav_days:
+                continue
+            lo, hi = min(nav_days), max(nav_days)
+            holes = [d for d in days if lo < d < hi and d not in nav_days]
+            if not holes:
+                continue
+            fills = load_fills(data_dir, account_id)
+            written: list[str] = []
+            for day in holes:
+                if not _is_settleable_day(data_dir, day):
+                    continue
+                if day not in close_cache:
+                    close_cache[day] = _daily_closes(data_dir, day)
+                closes = close_cache[day]
+                if not closes:
+                    continue
+                nav = _nav_as_of(data_dir, day, account_id, closes, fills)
+                if day not in bench_cache:
+                    bench_cache[day] = _index_close(data_dir, day)
+                if bench_cache[day] is not None:
+                    nav["benchmark_close"] = bench_cache[day]
+                _write_nav_line(data_dir, day, nav, account_id)
+                written.append(day)
+                summary["written"] += 1
+            if written:
+                summary["accounts"][account_id] = written
+                summary["days"] = sorted(set(summary["days"]) | set(written))
+                logger.info("paper nav 空洞回填 %s: %s", account_id, written)
+    return summary
+
+
 def overview(data_dir: Path, price_map: dict[str, float] | None = None, account_id: str = DEFAULT_ACCOUNT_ID) -> dict:
-    """总览 (盘中实时估算): 现金 + 持仓市值 + 估算净值。"""
+    """总览: 现金 + 持仓市值 + 估算净值。
+
+    估值优先级: price_map (盘中实时快照 / 调用方指定) → 该标的最新日K收盘价
+    (与定版净值同口径) → 成本价 (无任何行情的兜底, 仅停牌/退市/新建仓才走到)。
+    price_map 缺某个标的时同样按此逐级回退, 不再直接落到成本价 —— 成本价回退
+    会让未实现盈亏整体消失 (买入后总资产恒等于买入前), 使累计收益看起来不动。
+    """
+    return _overview(data_dir, price_map, account_id, {})
+
+
+def overview_many(
+    data_dir: Path,
+    account_ids: list[str],
+    price_map: dict[str, float] | None = None,
+) -> dict[str, dict]:
+    """批量 overview: 最近收盘价每资产类型只取一次, 供 /compare 逐账户循环使用。
+
+    结果与逐个调用 overview 完全一致, 只是共享已预取的 close_maps, 避免 N 个
+    账户各校验一遍分区指纹 (39 账户 90ms → 单次)。
+    """
+    close_maps: dict[str, dict[str, float]] = {}
+    return {
+        account_id: _overview(data_dir, price_map, account_id, close_maps)
+        for account_id in account_ids
+    }
+
+
+def _overview(
+    data_dir: Path,
+    price_map: dict[str, float] | None,
+    account_id: str,
+    close_maps: dict[str, dict[str, float]],
+) -> dict:
+    """overview 实现; close_maps 由调用方持有, 跨账户复用已扫描的收盘价。"""
     acc = get_account(data_dir, account_id)
     if acc is None:
         return {"initialized": False}
     positions = load_positions(data_dir, account_id)
     today = cn_today().isoformat()
+    # 最近收盘价按资产类型懒加载: 全部持仓都能从 price_map 取到时一次都不扫描日K
     holdings = []
     mv = 0.0
     for symbol, pos in sorted(positions.items()):
         if pos["qty"] <= 0:
             continue
+        asset_type = pos.get("asset_type", "stock")
+        # price_map 为 None 时 .get 必然返回 None, 直接进入收盘价回退分支
         price = (price_map or {}).get(symbol)
-        last = price if price is not None else pos["avg_cost"]
+        if price is not None:
+            source = "live"
+        else:
+            if asset_type not in close_maps:
+                close_maps[asset_type] = latest_close_prices(data_dir, asset_type)
+            price = close_maps[asset_type].get(symbol)
+            source = "close" if price is not None else "cost"
+            if price is None:
+                price = pos["avg_cost"]
+        last = float(price)
         mv += pos["qty"] * last
         holdings.append({
             "symbol": symbol,
-            "asset_type": pos.get("asset_type", "stock"),
+            "asset_type": asset_type,
             "qty": pos["qty"],
             "avg_cost": pos["avg_cost"],
             "last_price": round(last, 4),
@@ -1143,6 +1664,8 @@ def overview(data_dir: Path, price_map: dict[str, float] | None = None, account_
             "pnl": round(pos["qty"] * (last - pos["avg_cost"]), 2),
             "pnl_pct": round((last / pos["avg_cost"] - 1) * 100, 2) if pos["avg_cost"] else 0.0,
             "available_qty": _available_of(pos, today),
+            # 估值来源 (加法扩展): live 实时快照 / close 最新收盘 / cost 成本兜底
+            "price_source": source,
         })
     return {
         "initialized": True,

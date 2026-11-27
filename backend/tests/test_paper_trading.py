@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import json
 from datetime import date, datetime, time, timedelta
 
 import polars as pl
@@ -19,6 +20,17 @@ SYM = "600519.SH"
 
 def _cap_account(tmp_path, cash: float = 1_000_000.0) -> dict:
     return paper.create_account(tmp_path, cash)
+
+
+def _freeze(monkeypatch, day: date, hhmm: time = time(8, 0)) -> None:
+    """把域模块的北京时钟钉在指定交易日某时刻 (created_at 由此产生)。
+
+    结算只认「下单时刻 vs 结算日价位的打印时刻」: 不钉时钟的话 created_at 是真实
+    今天, 补结算测试里的历史交易日会被正确判成「未来订单」而拒绝成交。
+    """
+    now = datetime.combine(day, hhmm, tzinfo=CN_TZ)
+    monkeypatch.setattr(paper, "cn_now", lambda: now)
+    monkeypatch.setattr(paper, "cn_today", lambda: now.date())
 
 
 def _write_daily(tmp_path, rows: list[tuple[date, float, float]]) -> None:
@@ -83,6 +95,64 @@ def test_qty_from_amount_floors_to_lot():
     assert paper.qty_from_amount(9_999.0, 100.0) == 0  # 不足一手
     assert paper.qty_from_amount(10_500.0, 100.0) == 100
     assert paper.qty_from_amount(99_000.0, 100.0) == 900
+
+
+def test_load_orders_reuses_snapshot_and_save_invalidates_it(tmp_path, monkeypatch):
+    account_id = "cache_account"
+    order = {
+        "id": "order_cache_1", "symbol": SYM, "side": "buy", "qty": 100,
+        "order_type": "market", "status": "pending",
+    }
+    paper.save_order(tmp_path, order, account_id)
+    first = paper.load_orders(tmp_path, account_id)
+    assert first == [order]
+
+    original_read_text = type(tmp_path).read_text
+    order_dir = paper._orders_dir(tmp_path, account_id)
+    order_reads = 0
+
+    def count_order_reads(path, *args, **kwargs):
+        nonlocal order_reads
+        if path.parent == order_dir:
+            order_reads += 1
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(tmp_path), "read_text", count_order_reads)
+    cached = paper.load_orders(tmp_path, account_id)
+    assert cached == [order]
+    assert order_reads == 0
+    cached[0]["status"] = "cancelled"
+    assert paper.load_orders(tmp_path, account_id)[0]["status"] == "pending"
+    assert order_reads == 0
+
+    updated = {**order, "status": "expired"}
+    paper.save_order(tmp_path, updated, account_id)
+    assert paper.load_orders(tmp_path, account_id)[0]["status"] == "expired"
+    assert order_reads == 1
+
+
+def test_intraday_fill_batch_reuses_one_order_snapshot(tmp_path, monkeypatch):
+    paper.create_account(tmp_path, 100_000)
+    for index, symbol in enumerate((SYM, "600000.SH"), start=1):
+        paper.save_order(tmp_path, {
+            "id": f"order_batch_{index}", "symbol": symbol, "side": "buy",
+            "qty": 100, "order_type": "market", "status": "pending",
+            "ref_price": 10.0, "created_at": f"2026-11-19T10:00:0{index}+08:00",
+        })
+    monkeypatch.setattr(paper, "_prev_close", lambda *_args: None)
+    original_load_orders = paper.load_orders
+    reads = 0
+
+    def counted_load_orders(*args, **kwargs):
+        nonlocal reads
+        reads += 1
+        return original_load_orders(*args, **kwargs)
+
+    monkeypatch.setattr(paper, "load_orders", counted_load_orders)
+    events = paper.evaluate_intraday(tmp_path, {SYM: 10.0, "600000.SH": 10.0})
+
+    assert len(events) == 2
+    assert reads == 1
 
 
 # ── 下单校验 ────────────────────────────────────────────
@@ -207,8 +277,9 @@ def test_limit_down_sell_rejected(tmp_path, monkeypatch):
     assert got["status"] == "expired" and "跌停" in got["reason"]
 
 
-def test_settle_next_open_close_and_postpone_expire(tmp_path):
+def test_settle_next_open_close_and_postpone_expire(tmp_path, monkeypatch):
     day = date(2026, 9, 24)
+    _freeze(monkeypatch, day, time(8, 0))  # 开盘前建单, 当日的开/收盘价都还没打印
     _cap_account(tmp_path)
     _write_daily(tmp_path, [
         (day - timedelta(days=1), 10.0, 10.0),
@@ -256,7 +327,7 @@ def test_pending_sell_occupies_available_quota(tmp_path, monkeypatch):
 def test_pending_buy_occupies_cash_at_fill(tmp_path, monkeypatch):
     """资金占用兜底: 两张 pending 买入, 第一张成交后现金不够第二张 → 第二张拒单留痕。"""
     day = date(2026, 9, 24)
-    monkeypatch.setattr(paper, "cn_today", lambda: day)
+    _freeze(monkeypatch, day, time(14, 0))  # 收盘前下单, 当日 close 单照常撮合
     _write_daily(tmp_path, [
         (day - timedelta(days=1), 10.0, 10.0),
         (day, 10.0, 10.0),  # 当日有行情, close 单才会在 settle 撮合
@@ -265,6 +336,9 @@ def test_pending_buy_occupies_cash_at_fill(tmp_path, monkeypatch):
     a, _ = paper.create_order(tmp_path, SYM, "buy", qty=500, order_type="close", ref_price=10.0)
     b, err = paper.create_order(tmp_path, SYM, "buy", qty=500, order_type="close", ref_price=10.0)
     assert err is None  # 预检按单张各自通过, 由撮合侧 (资金/占用双闸) 兜底
+    # 冻结时钟后两单 created_at 毫秒相同, 会给撮合顺序留下歧义: 显式让 b 晚于 a
+    b["created_at"] = f"{day.isoformat()}T14:01:00+08:00"
+    paper.save_order(tmp_path, b)
     paper.settle_day(tmp_path, day.isoformat())
     assert paper.get_order(tmp_path, a["id"])["status"] == "filled"
     got_b = paper.get_order(tmp_path, b["id"])
@@ -301,8 +375,9 @@ def test_position_symbol_cap(tmp_path, monkeypatch):
     assert err is None and ok["status"] == "pending"
 
 
-def test_settle_idempotent_no_double_fill(tmp_path):
+def test_settle_idempotent_no_double_fill(tmp_path, monkeypatch):
     day = date(2026, 9, 24)
+    _freeze(monkeypatch, day, time(8, 0))
     _cap_account(tmp_path)
     _write_daily(tmp_path, [(day, 10.0, 10.5)])
     paper.create_order(tmp_path, SYM, "buy", qty=100, order_type="next_open", ref_price=10.0)
@@ -314,8 +389,92 @@ def test_settle_idempotent_no_double_fill(tmp_path):
     assert cash == pytest.approx(1_000_000 - fills[0]["qty"] * fills[0]["price"] - fills[0]["fee"])
 
 
-def test_corporate_action_adjusts_position_and_idempotent(tmp_path):
+def test_settle_missed_days_backfills_missed_settlement(tmp_path):
+    """管道漏结算后按升序补算: 滞留单按它本该成交的交易日开盘价成交, 不拖到补算当天。"""
+    d1, d2, d3 = date(2026, 11, 20), date(2026, 11, 23), date(2026, 11, 24)
+    _cap_account(tmp_path)
+    _write_daily(tmp_path, [
+        (d1 - timedelta(days=1), 10.0, 10.0),
+        (d1, 10.0, 10.2),
+        (d2, 10.6, 10.8),   # 漏结算那天的开盘价
+        (d3, 11.0, 11.2),   # 补算当天的开盘价 (不该被用到)
+    ])
+    order, _ = paper.create_order(tmp_path, SYM, "buy", qty=100, order_type="next_open", ref_price=10.0)
+    order["created_at"] = f"{d1.isoformat()}T10:05:00+08:00"  # 当日开盘后才下单
+    paper.save_order(tmp_path, order)
+
+    # d1 结算: 09:30 之后建单 → 顺延到下一个交易日, 不计顺延
+    paper.settle_day(tmp_path, d1.isoformat())
+    assert paper.get_order(tmp_path, order["id"])["postponed"] == 0
+
+    # d2 的管道没跑 (模拟日K同步硬失败), 直接在 d3 补算
+    missed = paper.settle_missed_days(tmp_path, d3.isoformat())
+    assert missed["days"] == [d2.isoformat()]
+    assert missed["filled"] == 1
+    got = paper.get_order(tmp_path, order["id"])
+    assert got["status"] == "filled"
+    assert got["fill_price"] == pytest.approx(paper.apply_slippage(10.6, "buy", 5.0))
+    # d2 的定版净值同时补齐
+    assert d2.isoformat() in {n["date"] for n in paper.load_nav(tmp_path)}
+
+    # 幂等: 再补一次没有待补日期
+    again = paper.settle_missed_days(tmp_path, d3.isoformat())
+    assert again["days"] == [] and again["filled"] == 0
+
+
+def test_settle_missed_days_skips_intraday_snapshot_partition(tmp_path):
+    """盘中快照分区不得用于补算 (会把没走完的价格当收盘价定版)。"""
+    day = date(2026, 11, 24)
+    part = tmp_path / "kline_daily" / f"date={day}"
+    part.mkdir(parents=True)
+    for hh, mm, settleable in ((11, 30, False), (15, 0, True)):
+        ts = int(datetime.combine(day, time(hh, mm), tzinfo=CN_TZ).timestamp() * 1000)
+        pl.DataFrame({
+            "symbol": [SYM], "open": [10.0], "close": [10.1], "quote_ts": [ts],
+        }).write_parquet(part / "part.parquet")
+        assert paper._is_settleable_day(tmp_path, day.isoformat()) is settleable
+
+
+def test_fill_nav_holes_backfills_interior_nav_only(tmp_path, monkeypatch):
+    """中间空洞只补净值: 现金按台账前缀精确重放, 订单/成交一律不动, 末值日不变。"""
+    d1, d2, d3, d4 = (date(2026, 11, 2), date(2026, 11, 3),
+                      date(2026, 11, 4), date(2026, 11, 5))
+    _freeze(monkeypatch, d1, time(8, 0))
+    _cap_account(tmp_path)
+    _write_daily(tmp_path, [
+        (d1, 10.0, 10.0),
+        (d2, 10.0, 10.5),
+        (d3, 10.5, 11.0),   # 停机那天的空洞
+        (d4, 11.0, 11.5),
+    ])
+    order, _ = paper.create_order(tmp_path, SYM, "buy", qty=100, order_type="next_open", ref_price=10.0)
+    paper.settle_day(tmp_path, d1.isoformat())
+    paper.settle_day(tmp_path, d2.isoformat())
+    paper.settle_day(tmp_path, d4.isoformat())  # d3 管道没跑
+
+    navs = {n["date"]: n for n in paper.load_nav(tmp_path)}
+    assert d3.isoformat() not in navs
+    fills_before = len(paper.load_fills(tmp_path))
+
+    holes = paper.fill_nav_holes(tmp_path, today=d4.isoformat())
+    assert holes["days"] == [d3.isoformat()] and holes["written"] == 1
+
+    navs = {n["date"]: n for n in paper.load_nav(tmp_path)}
+    hole = navs[d3.isoformat()]
+    assert hole["cash"] == pytest.approx(navs[d2.isoformat()]["cash"])  # 期间无成交
+    assert hole["mv"] == pytest.approx(100 * 11.0)                       # 当日收盘价
+    assert len(paper.load_fills(tmp_path)) == fills_before               # 没补记账
+    assert paper.get_order(tmp_path, order["id"])["status"] == "filled"  # 订单状态不动
+    assert max(navs) == d4.isoformat()                                    # 末值日不变
+
+    # 幂等 + 与尾部补结算无冲突
+    assert paper.fill_nav_holes(tmp_path, today=d4.isoformat())["written"] == 0
+    assert paper.settle_missed_days(tmp_path, d4.isoformat())["days"] == []
+
+
+def test_corporate_action_adjusts_position_and_idempotent(tmp_path, monkeypatch):
     day = date(2026, 9, 24)
+    _freeze(monkeypatch, day - timedelta(days=1), time(14, 0))  # 除权日前一天收盘前下单
     _cap_account(tmp_path)
     _write_daily(tmp_path, [
         (day - timedelta(days=1), 10.0, 10.0),
@@ -365,6 +524,105 @@ def test_nav_and_overview_math(tmp_path, monkeypatch):
     paper._write_nav_line(tmp_path, day.isoformat(), nav)
     lines = paper.load_nav(tmp_path)
     assert len(lines) == 1 and lines[0]["nav"] == pytest.approx(nav["nav"])
+
+
+def test_overview_falls_back_to_latest_close_not_cost(tmp_path, monkeypatch):
+    """缺实时快照时按最新收盘价估值, 不落成本价。
+
+    成本价回退会让未实现盈亏整体消失 (买入后总资产恒等于买入前), 表现为
+    「累计收益一直不动」。这里买入后收盘价上涨, 总资产必须跟着变。
+    """
+    day = date(2026, 9, 24)
+    monkeypatch.setattr(paper, "cn_today", lambda: day)
+    paper._invalidate_last_close_cache()
+    _cap_account(tmp_path, 100_000.0)
+    _write_daily(tmp_path, [(day - timedelta(days=1), 10.0, 10.0)])
+    _, err = paper.create_order(tmp_path, SYM, "buy", qty=1000, ref_price=10.0)
+    assert err is None
+    paper.evaluate_intraday(tmp_path, {SYM: 10.0})
+    fill = next(f for f in paper.load_fills(tmp_path) if f.get("kind", "fill") == "fill")
+
+    # 未传 price_map: 回退到最新收盘价 10.0 (与买入同价, 市值仍为 10000)
+    ov = paper.overview(tmp_path)
+    assert ov["estimating"] is False
+    assert ov["holdings"][0]["price_source"] == "close"
+    assert ov["market_value"] == pytest.approx(10_000.0)
+
+    # 收盘价上涨到 12: 未实现盈亏必须体现, 而不是继续按成本 10 计
+    _write_daily(tmp_path, [(day, 12.0, 12.0)])
+    paper._invalidate_last_close_cache()
+    ov2 = paper.overview(tmp_path)
+    assert ov2["holdings"][0]["last_price"] == pytest.approx(12.0)
+    assert ov2["market_value"] == pytest.approx(12_000.0)
+    assert ov2["total_pnl"] == pytest.approx(ov2["cash"] + 12_000.0 - 100_000.0)
+    # avg_cost 含买入费摊薄, 未实现盈亏按 avg_cost 计
+    avg_cost = ov2["holdings"][0]["avg_cost"]
+    assert ov2["holdings"][0]["pnl"] == pytest.approx(1000 * (12.0 - avg_cost))
+    assert fill["price"] < avg_cost  # 费用摊薄后成本高于成交价
+
+
+def test_overview_falls_back_to_cost_when_no_quote(tmp_path, monkeypatch):
+    """连一根日K都没有时仍按成本兜底 (price_source=cost), 不抛异常。"""
+    day = date(2026, 9, 24)
+    monkeypatch.setattr(paper, "cn_today", lambda: day)
+    paper._invalidate_last_close_cache()
+    _cap_account(tmp_path, 100_000.0)
+    _write_daily(tmp_path, [(day - timedelta(days=1), 10.0, 10.0)])
+    _, err = paper.create_order(tmp_path, SYM, "buy", qty=1000, ref_price=10.0)
+    assert err is None
+    paper.evaluate_intraday(tmp_path, {SYM: 10.0})
+
+    # 删掉全部日K → 无任何收盘价可回退
+    for part in (tmp_path / "kline_daily").glob("date=*"):
+        for f in part.iterdir():
+            f.unlink()
+        part.rmdir()
+    paper._invalidate_last_close_cache()
+    ov = paper.overview(tmp_path)
+    assert ov["holdings"][0]["price_source"] == "cost"
+    pos = paper.load_positions(tmp_path)[SYM]
+    assert ov["market_value"] == pytest.approx(pos["qty"] * pos["avg_cost"])
+
+
+def test_overview_price_map_missing_symbol_falls_back_to_close(tmp_path, monkeypatch):
+    """price_map 只覆盖部分标的时, 未覆盖的按收盘价而非成本价估值。"""
+    day = date(2026, 9, 24)
+    monkeypatch.setattr(paper, "cn_today", lambda: day)
+    paper._invalidate_last_close_cache()
+    _cap_account(tmp_path, 100_000.0)
+    other = "000001.SZ"
+    _write_daily(tmp_path, [(day - timedelta(days=1), 10.0, 10.0)])
+    # 第二只标的单独写分区
+    repo = KlineRepository(DataStore(tmp_path))
+    repo.append_daily(pl.DataFrame({
+        "symbol": [other], "date": [day - timedelta(days=1)],
+        "open": [20.0], "high": [20.0], "low": [20.0], "close": [20.0],
+        "volume": [10000.0], "amount": [200000.0],
+    }))
+    paper.create_order(tmp_path, SYM, "buy", qty=1000, ref_price=10.0)
+    paper.create_order(tmp_path, other, "buy", qty=100, ref_price=20.0)
+    paper.evaluate_intraday(tmp_path, {SYM: 10.0, other: 20.0})
+    paper._invalidate_last_close_cache()
+
+    # 只给 SYM 实时价 11, other 不在 map 里 → 用收盘价 20
+    ov = paper.overview(tmp_path, {SYM: 11.0})
+    by_symbol = {h["symbol"]: h for h in ov["holdings"]}
+    assert by_symbol[SYM]["price_source"] == "live"
+    assert by_symbol[SYM]["last_price"] == pytest.approx(11.0)
+    assert by_symbol[other]["price_source"] == "close"
+    assert by_symbol[other]["last_price"] == pytest.approx(20.0)
+
+
+def test_latest_close_prices_cache_invalidated_by_new_partition(tmp_path):
+    """缓存按分区指纹失效: 新分区落盘后立刻读到新价, 不会读到旧快照。"""
+    day = date(2026, 9, 24)
+    paper._invalidate_last_close_cache()
+    _write_daily(tmp_path, [(day, 10.0, 10.0)])
+    assert paper.latest_close_prices(tmp_path)[SYM] == pytest.approx(10.0)
+
+    # 同进程内新增一个更新日期的分区
+    _write_daily(tmp_path, [(day + timedelta(days=1), 13.0, 13.0)])
+    assert paper.latest_close_prices(tmp_path)[SYM] == pytest.approx(13.0)
 
 
 def test_round_trips_fifo_stats(tmp_path):
@@ -593,7 +851,6 @@ def test_multi_account_isolation(tmp_path, monkeypatch):
     paper.update_settings(tmp_path, "acc_a", queue_limit_orders=True)
     assert paper.get_account(tmp_path, "default")["queue_limit_orders"] is False
     assert paper.get_account(tmp_path, "acc_a")["queue_limit_orders"] is True
-
     # 净值隔离
     paper.settle_day(tmp_path, day.isoformat(), account_id="default")
     paper.settle_day(tmp_path, day.isoformat(), account_id="acc_a")
@@ -694,3 +951,34 @@ def test_limit_pct_star_689():
     # 科创板 689 号段 (存托凭证, 如 689009.SH 九号公司) 为 ±20%,
     # 与 price_limits.board_limit_pct 一致
     assert paper.limit_pct("689009.SH", "stock") == 0.20
+
+
+def test_list_account_ids_dedups_when_dir_name_differs_from_id(tmp_path):
+    """目录名与 account.json 的 id 不一致时, 同一 id 只出现一次且取目录名一致的那份。
+
+    真实故障: 空的 default/ 目录里 account.json 的 id 被写成 paper_five_themes_1019,
+    与真实目录同名 → list_account_ids 返回两个相同 id, /compare 出两行,
+    settle_day 也对同一账户结算两遍。
+    """
+    paper.create_account(tmp_path, 1_000_000, name="真实账户")
+    real = tmp_path / "paper" / "accounts" / "default"
+    dup = tmp_path / "paper" / "accounts" / "stale_copy"
+    dup.mkdir(parents=True, exist_ok=True)
+    # 副本目录里 id 冒用真实账户名, 但目录名不同
+    acc = json.loads((real / "account.json").read_text(encoding="utf-8"))
+    acc["id"] = "default"
+    acc["cash"] = 123.0  # 与真实账户不同的现金, 便于确认取到的是哪一份
+    (dup / "account.json").write_text(json.dumps(acc), encoding="utf-8")
+
+    ids = paper.list_account_ids(tmp_path)
+    assert ids == ["default"], f"应去重为单个 id, 实际 {ids}"
+    # 读写按目录名定位 → 必须取真实目录 (现金 100 万) 而非副本
+    assert paper.get_account(tmp_path, "default")["cash"] == pytest.approx(1_000_000.0)
+
+
+def test_list_account_ids_keeps_prefixed_id_when_dir_matches(tmp_path):
+    """正常情况 (目录名 == id) 不受去重影响, 多账户顺序按创建时间。"""
+    paper.create_account(tmp_path, 1_000_000, account_id="default")
+    paper.create_account(tmp_path, 500_000, account_id="acc_a")
+    paper.create_account(tmp_path, 200_000, account_id="acc_b")
+    assert paper.list_account_ids(tmp_path) == ["default", "acc_a", "acc_b"]

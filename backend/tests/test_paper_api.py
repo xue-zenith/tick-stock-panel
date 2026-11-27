@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -166,3 +167,40 @@ def test_compare_accounts(client: TestClient):
     # 字段完整性 (对比表依赖)
     for key in ("cash", "market_value", "total_pnl", "profit_loss_ratio", "max_drawdown", "avg_holding_days", "realized_pnl"):
         assert key in row
+
+
+def test_compare_uses_close_price_when_no_live_snapshot(client: TestClient, tmp_path: Path):
+    """/compare 无实时快照时按最新收盘价估值, 未实现盈亏要体现。
+
+    成本价回退会让买入后的总资产恒等于买入前, 表现为累计收益长期不动。
+    """
+    import polars as pl
+
+    from app.strategy import paper
+    from app.tickflow.repository import DataStore, KlineRepository
+
+    paper._invalidate_last_close_cache()
+    sym = "600519.SH"
+    client.post("/api/paper/account", json={"initial_cash": 100000})
+    # 写两根日K: 买入日 10 元, 次日收盘 12 元
+    KlineRepository(DataStore(tmp_path)).append_daily(pl.DataFrame({
+        "symbol": [sym, sym],
+        "date": [date(2026, 9, 23), date(2026, 9, 24)],
+        "open": [10.0, 12.0], "high": [10.0, 12.0], "low": [10.0, 12.0],
+        "close": [10.0, 12.0], "volume": [10000.0, 10000.0],
+        "amount": [100000.0, 120000.0],
+    }))
+    r = client.post("/api/paper/orders", json={"symbol": sym, "side": "buy", "qty": 1000, "ref_price": 10.0})
+    assert r.status_code == 200, r.text
+    paper.evaluate_intraday(tmp_path, {sym: 10.0})
+    paper._invalidate_last_close_cache()
+
+    row = client.get("/api/paper/compare").json()["accounts"][0]
+    # 收盘价 12 → 市值 12000, 未实现盈亏体现出来, 而非按成本 10 计的 10000
+    assert row["market_value"] == pytest.approx(12000.0)
+    assert row["total_pnl"] > 0
+    assert row["pnl_pct"] > 0
+    # /overview 同口径
+    ov = client.get("/api/paper/overview").json()
+    assert ov["market_value"] == pytest.approx(12000.0)
+    assert ov["holdings"][0]["price_source"] == "close"

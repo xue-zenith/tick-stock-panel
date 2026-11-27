@@ -298,12 +298,15 @@ def compare_accounts(request: Request):
         except Exception as e:  # noqa: BLE001 — 快照来源不定 (行情服务/数据缺失), 软失败降级定版口径
             logger.warning("paper compare 实时快照不可用, 用定版口径: %s", e)
 
+    # 逐账户估值: 收盘价回退按资产类型只扫一次分区, 不随账户数放大
+    account_ids = [aid for aid in paper.list_account_ids(data_dir) if paper.get_account(data_dir, aid) is not None]
+    ovs = paper.overview_many(data_dir, account_ids)
+    live_ovs = paper.overview_many(data_dir, account_ids, live_snapshot) if live_snapshot is not None else {}
+
     rows = []
-    for acc_id in paper.list_account_ids(data_dir):
+    for acc_id in account_ids:
         acc = paper.get_account(data_dir, acc_id)
-        if acc is None:
-            continue
-        ov = paper.overview(data_dir, account_id=acc_id)
+        ov = ovs.get(acc_id) or {}
         if not ov.get("initialized"):
             continue  # 空壳目录 (懒创建) 不进对比
         st = paper.stats(data_dir, acc_id)
@@ -316,7 +319,7 @@ def compare_accounts(request: Request):
         # 盘中估算字段 (加法扩展): live_* 为快照价口径, 旧前端忽略不影响
         live_total = live_pnl_pct = None
         if live_snapshot is not None and acc.get("status") == "active":
-            live_ov = paper.overview(data_dir, live_snapshot, account_id=acc_id)
+            live_ov = live_ovs.get(acc_id) or {}
             if live_ov.get("initialized"):
                 live_total = live_ov.get("total")
                 if initial > 0:

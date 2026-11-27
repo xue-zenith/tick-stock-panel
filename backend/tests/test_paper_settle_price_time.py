@@ -172,6 +172,28 @@ def test_market_order_placed_after_close_not_filled_by_close_fallback(data_dir, 
     assert paper.get_order(data_dir, order["id"])["fill_price"] == pytest.approx(paper.apply_slippage(10.6, "buy", 5.0))
 
 
+def test_settle_earlier_day_never_fills_order_created_later(data_dir, monkeypatch):
+    """补结算更早的交易日时, 之后才创建的订单不得按那天的开盘价成交 (时间穿越)。
+
+    11-23 结算漏跑后补算 11-23, 若把 11-24 才建的 next_open 单按 11-23 开盘价成交,
+    就是用未来信息回填历史。该单必须留到它自己所属的交易日。
+    """
+    _freeze(monkeypatch, NEXT, time(8, 0))  # 次日开盘前建单
+    paper.create_account(data_dir, 1_000_000)
+    order, err = paper.create_order(data_dir, SYM, "buy", qty=100, order_type="next_open", ref_price=10.5)
+    assert err is None
+
+    # 回头结算 DAY: 该单在 DAY 开盘时还不存在 → 不成交, 也不计顺延
+    assert paper.settle_day(data_dir, DAY.isoformat())["filled"] == 0
+    got = paper.get_order(data_dir, order["id"])
+    assert got["status"] == "pending" and got["postponed"] == 0
+
+    # 到它所属的 NEXT 才按 NEXT 开盘价成交
+    assert paper.settle_day(data_dir, NEXT.isoformat())["filled"] == 1
+    assert paper.get_order(data_dir, order["id"])["fill_price"] == pytest.approx(
+        paper.apply_slippage(10.5, "buy", 5.0))
+
+
 def test_naive_stamp_is_beijing_and_unparseable_stamp_keeps_old_behavior(data_dir, monkeypatch):
     """兼容: 无时区的时间戳按北京墙钟判定; 时间戳缺失/损坏的旧订单不拦截 (沿用原行为)。"""
     _freeze(monkeypatch, DAY, time(14, 0))
