@@ -11,7 +11,6 @@ quote_service,depth_service}` 的依赖改为显式参数。
 """
 from __future__ import annotations
 
-import copy
 import json
 import math
 import os
@@ -199,7 +198,9 @@ def _read_ext_rows(data_dir, config: ExtConfig, dimension_field: str) -> list[di
     if sig is not None:
         cached = _EXT_ROWS_CACHE.get(sig)
         if cached is not None:
-            return copy.deepcopy(cached)
+            # 直接返回缓存引用: 调用方 (_dimension_rank) 只读不突变, 每次重建
+            # 对整表 (数千行) deepcopy 是纯浪费。
+            return cached
     try:
         df = pl.read_parquet(files, hive_partitioning=True)
     except TypeError:
@@ -230,7 +231,7 @@ def _read_ext_rows(data_dir, config: ExtConfig, dimension_field: str) -> list[di
         if len(_EXT_ROWS_CACHE) >= _EXT_ROWS_CACHE_MAX:
             _EXT_ROWS_CACHE.clear()
         _EXT_ROWS_CACHE[sig] = rows
-    return copy.deepcopy(rows)
+    return rows
 
 
 def _dimension_values(raw: Any) -> list[str]:
@@ -343,9 +344,21 @@ def _dimension_rank(rows: list[dict], repo, kind: str, limit: int = 5, level: in
 # Top 行 / 涨跌幅分桶
 # ================================================================
 
-def _top_rows(rows: list[dict], key: str, descending: bool, limit: int = 8) -> list[dict]:
-    filtered = [r for r in rows if _finite(r.get(key)) is not None]
-    filtered.sort(key=lambda r: _finite(r.get(key)) or 0, reverse=descending)
+def _top_rows_from_frame(df: pl.DataFrame, key: str, descending: bool, limit: int = 8) -> list[dict]:
+    """Top N 行 (按 key 排序): 直接在帧上排序取头部, 不物化全表 dict。
+
+    以行号作次级排序键, 平手时保持原行序 (与旧 list 稳定排序同结果)。
+    """
+    if df.is_empty() or key not in df.columns:
+        return []
+    filtered = df.filter(pl.col(key).is_not_null())
+    if filtered.is_empty():
+        return []
+    ordered = (
+        filtered.with_row_index("_row")
+        .sort([key, "_row"], descending=[descending, False])
+        .head(limit)
+    )
     return [
         {
             "symbol": r.get("symbol"),
@@ -356,7 +369,7 @@ def _top_rows(rows: list[dict], key: str, descending: bool, limit: int = 8) -> l
             "turnover_rate": _finite(r.get("turnover_rate")),
             "board": _board(str(r.get("symbol") or "")),
         }
-        for r in filtered[:limit]
+        for r in ordered.to_dicts()
     ]
 
 
@@ -431,45 +444,139 @@ def build_market_overview(
         }
 
     df = svc._load_enriched_for_date(as_of)
-    if df.is_empty():
-        rows: list[dict] = []
-    else:
+    empty = df.is_empty()
+    if not empty:
         cols = [
             "symbol", "name", "close", "change_pct", "amount", "turnover_rate", "volume",
             "vol_ratio_5d", "consecutive_limit_ups", "signal_limit_up", "signal_broken_limit_up", "signal_limit_down",
             "ma5", "ma20", "ma60", "high_60d", "low_60d", "signal_n_day_high", "signal_n_day_low",
         ]
         df = df.select([c for c in cols if c in df.columns])
-        rows = df.to_dicts()
+        # NaN → null: 对齐 _finite 的 "非有限值按缺失" 口径 (NaN 在 IEEE 比较里的
+        # 行为与 Python 侧 None 分支不同, 不归一会产生错误计数)
+        float_cols = [c for c, dt in df.schema.items() if dt.is_float()]
+        df = df.with_columns([pl.col(c).fill_nan(None) for c in float_cols])
+        # 过滤真停牌（volume=0 且 change_pct=0），保留有涨跌幅的浮点误差股以对齐同花顺口径
+        if "volume" in df.columns:
+            df = df.filter(
+                (pl.col("volume") > 0) | (pl.col("change_pct") != 0)
+            )
 
-    # 过滤真停牌（volume=0 且 change_pct=0），保留有涨跌幅的浮点误差股以对齐同花顺口径
-    if rows and "volume" in rows[0]:
-        rows = [r for r in rows
-                if (_finite(r.get("volume")) or 0) > 0
-                or (_finite(r.get("change_pct")) or 0) != 0]
+    total = df.height
+    # 列式取值: 不做全表 to_dicts (5500 行 × 19 列 ≈ 10 万 dict 物化), 只把
+    # 聚合用到的列各转一次 Python list; 下面的单遍循环与旧多遍实现逐行同序,
+    # 浮点累加结果完全一致。缺列按全 None/False 补齐 (与旧 .get() 缺键同语义)。
+    def _col(name: str, default: Any) -> list:
+        if empty or name not in df.columns:
+            return [default] * total
+        return df[name].to_list()
 
-    total = len(rows)
-    up = sum(1 for r in rows if (_finite(r.get("change_pct")) or 0) > 0)
-    down = sum(1 for r in rows if (_finite(r.get("change_pct")) or 0) < 0)
+    def _fcol(name: str) -> list:
+        if empty or name not in df.columns:
+            return [None] * total
+        return df[name].fill_nan(None).to_list()
+
+    col_symbol = _col("symbol", None)
+    col_name = _col("name", None)
+    col_change = _fcol("change_pct")
+    col_amount = _fcol("amount")
+    col_close = _fcol("close")
+    col_turnover = _fcol("turnover_rate")
+    col_vol_ratio = _fcol("vol_ratio_5d")
+    col_consec = _fcol("consecutive_limit_ups")
+    col_ma5 = _fcol("ma5")
+    col_ma20 = _fcol("ma20")
+    col_ma60 = _fcol("ma60")
+    col_high60 = _fcol("high_60d")
+    col_low60 = _fcol("low_60d")
+    col_signal_up = _col("signal_limit_up", False)
+    col_signal_broken = _col("signal_broken_limit_up", False)
+    col_signal_down = _col("signal_limit_down", False)
+    col_sig_high = _col("signal_n_day_high", False)
+    col_sig_low = _col("signal_n_day_low", False)
+
+    up = down = 0
+    total_amount = 0.0
+    pct_values: list[float] = []
+    limit_up = broken = limit_down = 0
+    max_boards = 0
+    above_ma5 = above_ma20 = above_ma60 = 0
+    new_high = new_low = 0
+    turnovers: list[float] = []
+    vol_ratios: list[float] = []
+    boards_map: dict[str, dict] = {}
+    tiers_map: dict[int, int] = {}
+    tiers_stocks: dict[int, list] = {}
+    for i in range(total):
+        change = col_change[i]
+        if change is not None:
+            pct_values.append(change)
+            if change > 0:
+                up += 1
+            elif change < 0:
+                down += 1
+        amount = _finite(col_amount[i]) or 0
+        total_amount += amount
+        consec = _finite(col_consec[i])
+        if bool(col_signal_up[i]) or (consec or 0) > 0:
+            limit_up += 1
+        if bool(col_signal_broken[i]):
+            broken += 1
+        if bool(col_signal_down[i]):
+            limit_down += 1
+        c = int(consec or 0)
+        if c > max_boards:
+            max_boards = c
+        close = col_close[i]
+        # 均线上方家数: 收盘价与均线均非缺失才比较 (与旧实现一致)
+        if close is not None:
+            ma = col_ma5[i]
+            if ma is not None and close >= ma:
+                above_ma5 += 1
+            ma = col_ma20[i]
+            if ma is not None and close >= ma:
+                above_ma20 += 1
+            ma = col_ma60[i]
+            if ma is not None and close >= ma:
+                above_ma60 += 1
+        # 创新高/低: 信号旗单独生效 (不要求 close 非缺失); 数值分支要求双非缺失
+        if bool(col_sig_high[i]) or (close is not None and col_high60[i] is not None and close >= col_high60[i]):
+            new_high += 1
+        if bool(col_sig_low[i]) or (close is not None and col_low60[i] is not None and close <= col_low60[i]):
+            new_low += 1
+        tv = _finite(col_turnover[i])
+        if tv is not None:
+            turnovers.append(tv)
+        vr = _finite(col_vol_ratio[i])
+        if vr is not None:
+            vol_ratios.append(vr)
+        b = _board(str(col_symbol[i] or ""))
+        item = boards_map.setdefault(b, {"board": b, "count": 0, "up": 0, "down": 0, "amount": 0.0})
+        item["count"] += 1
+        ch = change if change is not None else 0
+        if ch > 0:
+            item["up"] += 1
+        elif ch < 0:
+            item["down"] += 1
+        item["amount"] += amount
+        if c > 0:
+            tiers_map[c] = tiers_map.get(c, 0) + 1
+            sym = str(col_symbol[i] or "")
+            if sym:
+                tiers_stocks.setdefault(c, []).append({
+                    "symbol": sym,
+                    "name": col_name[i] or "",
+                    "amount": amount,
+                })
+
     flat = max(0, total - up - down)
     up_pct = up / total * 100 if total else 0
     down_pct = down / total * 100 if total else 0
-
-    amounts = [_finite(r.get("amount")) or 0 for r in rows]
-    total_amount = sum(amounts)
     avg_amount = total_amount / total if total else 0
-
-    pct_values = [_finite(r.get("change_pct")) for r in rows]
-    pct_values = [v for v in pct_values if v is not None]
     avg_pct = sum(pct_values) / len(pct_values) if pct_values else 0
     median_pct = sorted(pct_values)[len(pct_values) // 2] if pct_values else 0
     strong_up = sum(1 for v in pct_values if v >= 0.03)
     strong_down = sum(1 for v in pct_values if v <= -0.03)
-
-    limit_up = sum(1 for r in rows if bool(r.get("signal_limit_up")) or (_finite(r.get("consecutive_limit_ups")) or 0) > 0)
-    broken = sum(1 for r in rows if bool(r.get("signal_broken_limit_up")))
-    limit_down = sum(1 for r in rows if bool(r.get("signal_limit_down")))
-    max_boards = max([int(_finite(r.get("consecutive_limit_ups")) or 0) for r in rows], default=0)
 
     # 五档 sealed 修正: 假涨停/假跌停不计入(需 Pro+ depth5.batch 能力)
     sealed_ready = False
@@ -489,49 +596,14 @@ def build_market_overview(
 
     seal_rate = limit_up / (limit_up + broken) * 100 if (limit_up + broken) > 0 else 0
 
-    def above_ma_count(ma_key: str) -> int:
-        return sum(1 for r in rows if (_finite(r.get("close")) is not None and _finite(r.get(ma_key)) is not None and (_finite(r.get("close")) or 0) >= (_finite(r.get(ma_key)) or 0)))
-
-    above_ma5 = above_ma_count("ma5")
-    above_ma20 = above_ma_count("ma20")
-    above_ma60 = above_ma_count("ma60")
-    new_high = sum(1 for r in rows if bool(r.get("signal_n_day_high")) or (_finite(r.get("close")) is not None and _finite(r.get("high_60d")) is not None and (_finite(r.get("close")) or 0) >= (_finite(r.get("high_60d")) or 0)))
-    new_low = sum(1 for r in rows if bool(r.get("signal_n_day_low")) or (_finite(r.get("close")) is not None and _finite(r.get("low_60d")) is not None and (_finite(r.get("close")) or 0) <= (_finite(r.get("low_60d")) or 0)))
-
-    turnovers = [_finite(r.get("turnover_rate")) for r in rows]
-    turnovers = [v for v in turnovers if v is not None]
     avg_turnover = sum(turnovers) / len(turnovers) if turnovers else 0
     high_turnover = sum(1 for v in turnovers if v >= 5)
 
-    boards_map: dict[str, dict] = {}
-    for r in rows:
-        b = _board(str(r.get("symbol") or ""))
-        item = boards_map.setdefault(b, {"board": b, "count": 0, "up": 0, "down": 0, "amount": 0.0})
-        item["count"] += 1
-        change = _finite(r.get("change_pct")) or 0
-        if change > 0:
-            item["up"] += 1
-        elif change < 0:
-            item["down"] += 1
-        item["amount"] += _finite(r.get("amount")) or 0
     boards = sorted(boards_map.values(), key=lambda x: x["amount"], reverse=True)
     for b in boards:
         count = b["count"] or 1
         b["up_pct"] = b["up"] / count * 100
 
-    tiers_map: dict[int, int] = {}
-    tiers_stocks: dict[int, list] = {}
-    for r in rows:
-        n = int(_finite(r.get("consecutive_limit_ups")) or 0)
-        if n > 0:
-            tiers_map[n] = tiers_map.get(n, 0) + 1
-            sym = str(r.get("symbol") or "")
-            if sym:
-                tiers_stocks.setdefault(n, []).append({
-                    "symbol": sym,
-                    "name": r.get("name") or "",
-                    "amount": _finite(r.get("amount")) or 0.0,
-                })
     tiers = [
         {
             "boards": k,
@@ -544,13 +616,23 @@ def build_market_overview(
     index_changes = [_finite(r.get("change_pct")) for r in indices]
     index_changes = [v for v in index_changes if v is not None]
     avg_index_pct = sum(index_changes) / len(index_changes) if index_changes else 0
-    vol_ratios = [_finite(r.get("vol_ratio_5d")) for r in rows]
-    vol_ratios = [v for v in vol_ratios if v is not None]
     avg_vol_ratio = sum(vol_ratios) / len(vol_ratios) if vol_ratios else 1
     high_vol_ratio = sum(1 for v in vol_ratios if v >= 1.5)
 
-    concept_rank = _dimension_rank(rows, repo, "concept")
-    industry_rank = _dimension_rank(rows, repo, "industry", level=2)
+    # 维度排名只需要 symbol/name/change_pct/amount 四个键 (leader 与聚合口径),
+    # 不再物化全行 dict —— 与旧 rows 引用同值。
+    quote_rows: list[dict] = [
+        {
+            "symbol": col_symbol[i],
+            "name": col_name[i],
+            "change_pct": col_change[i],
+            "amount": _finite(col_amount[i]) or 0,
+        }
+        for i in range(total)
+    ]
+
+    concept_rank = _dimension_rank(quote_rows, repo, "concept")
+    industry_rank = _dimension_rank(quote_rows, repo, "industry", level=2)
 
     strong_diff_pct = (strong_up - strong_down) / total * 100 if total else 0
     high_vol_pct = high_vol_ratio / total * 100 if total else 0
@@ -625,10 +707,10 @@ def build_market_overview(
         },
         "radar": radar,
         "emotion": {"score": emotion_score, "label": emotion_label},
-        "top_gainers": _top_rows(rows, "change_pct", True),
-        "top_losers": _top_rows(rows, "change_pct", False),
-        "turnover_leaders": _top_rows(rows, "amount", True),
-        "active_leaders": _top_rows(rows, "turnover_rate", True),
+        "top_gainers": _top_rows_from_frame(df, "change_pct", True),
+        "top_losers": _top_rows_from_frame(df, "change_pct", False),
+        "turnover_leaders": _top_rows_from_frame(df, "amount", True),
+        "active_leaders": _top_rows_from_frame(df, "turnover_rate", True),
         "concept_rank": concept_rank,
         "industry_rank": industry_rank,
     })
