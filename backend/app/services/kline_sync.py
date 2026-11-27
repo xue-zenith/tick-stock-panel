@@ -38,7 +38,7 @@ from app.services import minute_adjust, preferences
 from app.services.shared_work import SharedWork, WorkBusyError
 from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.client import get_client
-from app.tickflow.rate_limits import chunked, reserve_and_wait, resolve_limit, sleep_between_batches
+from app.tickflow.rate_limits import chunked, reserve_and_wait, resolve_limit
 from app.tickflow.repository import KlineRepository, replace_with_retry
 from app.tickflow.request_guard import (
     SDKCallTimeoutError as SDKCallTimeoutError,
@@ -756,28 +756,42 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
     if end_time:
         sdk_kwargs["end_time"] = _datetime_to_ms(end_time)
 
-    chunks = chunked(symbols, limit.batch)
+    chunks = list(chunked(symbols, limit.batch))
+    total = len(chunks)
     all_dfs: list[pl.DataFrame] = []
     failed_syms: list[str] = []
 
-    for i, chunk in enumerate(chunks):
-        sleep_between_batches(i, limit.rpm)
+    def _fetch(chunk: list[str]) -> tuple[pl.DataFrame | None, Exception | None]:
+        # 令牌桶门控 (与 sync_daily_batch 同一机制): 少量 worker 并发存活重叠
+        # 网络 RTT, 实际 SDK 发包由进程级令牌桶按 60/rpm 在共享时间轴上串行
+        # 放行, 不超 rpm。纯串行 sleep_between_batches 版本的 RTT 等待完全不
+        # 重叠 —— 全市场 ~110 批 × 2.5s 间隔 ≈ 每日固定 4-5 分钟纯等待。
+        reserve_and_wait(limit.rpm)
         try:
-            raw = _sdk_call_with_deadline(lambda: tf.klines.ex_factors(chunk, **sdk_kwargs))  # noqa: B023
-            normalized = _normalize_adj_factor(raw)
-            if not normalized.is_empty():
-                all_dfs.append(normalized)
-            logger.debug("adj_factor chunk %d/%d: %d symbols", i + 1, len(chunks), len(chunk))
+            raw = _sdk_call_with_deadline(lambda: tf.klines.ex_factors(chunk, **sdk_kwargs))
+            return (_normalize_adj_factor(raw), None)
         except SDKCallTimeoutError as e:
-            # on_chunk_done 在 try 外, 成败都会走到 → 心跳/取消检查点不缺
-            logger.warning("adj_factor chunk %d/%d timed out: %s", i + 1, len(chunks), e)
-            failed_syms.extend(chunk)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("adj_factor chunk %d/%d failed: %s", i + 1, len(chunks), e)
-            failed_syms.extend(chunk)
+            return (None, e)
+        except Exception as e:  # noqa: BLE001 — JobCancelledError 是 BaseException 不会被吞
+            return (None, e)
 
-        if on_chunk_done:
-            on_chunk_done(i + 1, len(chunks))
+    workers = min(total, 8)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        # pool.map 按提交顺序产出 (与 sync_daily_batch 一致) → 心跳序号严格单调
+        # [1..total]; on_chunk_done 抛 JobCancelledError (BaseException) → 跳出
+        # with → pool.shutdown(wait=True) 等 in-flight 跑完当前 deadline 调用 → 上抛。
+        for i, (normalized, err) in enumerate(pool.map(_fetch, chunks)):
+            if err is not None:
+                if isinstance(err, SDKCallTimeoutError):
+                    logger.warning("adj_factor chunk %d/%d timed out: %s", i + 1, total, err)
+                else:
+                    logger.warning("adj_factor chunk %d/%d failed: %s", i + 1, total, err)
+                failed_syms.extend(chunks[i])
+            elif normalized is not None and not normalized.is_empty():
+                all_dfs.append(normalized)
+            logger.debug("adj_factor chunk %d/%d: %d symbols", i + 1, total, len(chunks[i]))
+            if on_chunk_done:
+                on_chunk_done(i + 1, total)
 
     # 部分失败可见化: 失败分块的标的不在 affected 里 → enriched 不会重算它们,
     # 它们会保持**旧的前复权价**直到下次成功同步。聚合一条 WARNING 让其可见。
