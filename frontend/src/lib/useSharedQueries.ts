@@ -15,6 +15,7 @@ export function useCapabilities() {
   return useQuery({
     queryKey: QK.capabilities,
     queryFn: api.capabilities,
+    staleTime: 60_000, // 能力集慢变 (数据源切换/插件装卸时由设置页失效), 免切页重拉
   })
 }
 
@@ -72,7 +73,7 @@ export function usePreferences() {
 export function useQuoteStatus(opts?: { enabled?: boolean; poll?: boolean }) {
   return useQuery({
     queryKey: QK.quoteStatus,
-    queryFn: api.quoteStatus,
+    queryFn: ({ signal }) => api.quoteStatus(signal),
     enabled: opts?.enabled ?? true,
     refetchInterval: opts?.poll ? 60_000 : false,
   })
@@ -102,7 +103,7 @@ export function useDataStatus(opts?: {
 }) {
   return useQuery({
     queryKey: QK.dataStatus,
-    queryFn: api.dataStatus,
+    queryFn: ({ signal }) => api.dataStatus(signal),
     staleTime: opts?.staleTime,
     // 首次统计和失效刷新由后台完成, 取到快照后自动停止兜底轮询。
     refetchInterval: opts?.refetchInterval ?? ((query) => query.state.data?.stats_pending ? 2_000 : false),

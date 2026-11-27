@@ -1585,7 +1585,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
   const isMinuteStrategy = detail?.execution_backend === 'minute_filter'
   const { data: minuteDataStatus } = useQuery({
     queryKey: QK.dataStatus,
-    queryFn: api.dataStatus,
+    queryFn: ({ signal }) => api.dataStatus(signal),
     enabled: isMinuteStrategy,
     staleTime: 60_000,
   })

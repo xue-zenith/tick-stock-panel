@@ -14,6 +14,10 @@ type RequestOptions = RequestInit & {
   /** 请求超时毫秒数; null 关闭。默认 30s — 后端依赖 polars, 偶发挂起时无超时
    *  会占满浏览器同源连接池, 拖垮整页所有请求 (表现为全部排队"已停止")。 */
   timeoutMs?: number | null
+  /** 传入外部 signal 时同时跳过默认超时 (上传/导出等自带中止与超时控制的调用方)。
+   *  缺省 (推荐): 外部 signal 与默认超时合并 —— 卸载/换参取消或超时任一先到即中止,
+   *  使 TanStack Query 的 signal 能透传进来及时释放连接池。 */
+  noTimeout?: boolean
 }
 
 export class ApiError extends Error {
@@ -50,24 +54,49 @@ export function friendlyStreamError(message: string | undefined | null): string 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
 /** 同步计算型接口 (回测/筛选等) 的放宽超时: 合法耗时可能远超轮询类接口。 */
 const COMPUTE_REQUEST_TIMEOUT_MS = 300_000
+/** GET 失败 toast 节流窗口: 1-2s 轮询类查询在后端抖动时, 同一路径每窗口最多
+ *  弹一次 (首次失败立即弹), 避免错误提示风暴持续触发 Toast 重渲染。
+ *  非幂等方法 (POST/PUT/DELETE) 视为用户主动操作, 不节流。 */
+const ERROR_TOAST_THROTTLE_MS = 10_000
+const _lastErrorToastAt = new Map<string, number>()
+
+function toastReadErrorThrottled(msg: string, key: string) {
+  const now = Date.now()
+  if (now - (_lastErrorToastAt.get(key) ?? 0) < ERROR_TOAST_THROTTLE_MS) return
+  if (_lastErrorToastAt.size > 200) _lastErrorToastAt.clear()
+  _lastErrorToastAt.set(key, now)
+  toast(msg, 'error')
+}
 /** 扩展数据拉取类长请求: 跟随后端配置的单次超时 (timeoutSeconds, 默认 30s) + 10s 解析/写盘缓冲。
  *  浏览器端 fetch 默认 30s abort 会先于后端超时触发, 大响应接口 (如全量集合竞价
  *  /day, 后端超时 120s) 必须把这层同步放宽。 */
 const extPullTimeoutMs = (timeoutSeconds?: number) => (timeoutSeconds ?? 30) * 1000 + 10_000
 
 async function request<T>(path: string, init?: RequestOptions): Promise<T> {
-  const { quiet, responseType = 'json', timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, ...fetchInit } = init ?? {}
+  const { quiet, responseType = 'json', timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, noTimeout = false, ...fetchInit } = init ?? {}
   const isFormData = fetchInit.body instanceof FormData
   const headers: Record<string, string> = {}
   if (!isFormData) headers['Content-Type'] = 'application/json'
   // 合并调用方传入的 headers (此前会被整体覆盖丢弃)
   Object.assign(headers, fetchInit.headers as Record<string, string> | undefined)
-  // 自带 signal 的调用方 (上传/串行队列) 由其自行控制中止; 其余走默认超时。
-  const ctl = timeoutMs == null || fetchInit.signal ? undefined : new AbortController()
+  // 取消源合并: 外部 signal (如 TanStack 卸载/换参取消) 与超时控制器任一先到
+  // 即中止, 让在途请求及时释放连接池。noTimeout = true 时保持旧语义: 自带
+  // signal 的调用方 (上传/串行队列) 完全自管中止与超时, 不套默认超时。
+  const external = fetchInit.signal
+  const ctl = timeoutMs == null || noTimeout ? undefined : new AbortController()
   const timeoutSeconds = Math.round((timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS) / 1000)
   let timer: number | undefined
   if (ctl && timeoutMs != null) timer = window.setTimeout(() => ctl.abort(), timeoutMs)
+  let onExternalAbort: (() => void) | undefined
+  if (ctl && external) {
+    if (external.aborted) ctl.abort()
+    else {
+      onExternalAbort = () => ctl.abort()
+      external.addEventListener('abort', onExternalAbort)
+    }
+  }
   let res: Response
+  const isReadRequest = (fetchInit.method ?? 'GET').toUpperCase() === 'GET'
   try {
     res = await fetch(`${BASE}${path}`, {
       ...fetchInit,
@@ -75,14 +104,20 @@ async function request<T>(path: string, init?: RequestOptions): Promise<T> {
       ...(ctl ? { signal: ctl.signal } : {}),
     })
   } catch (err) {
+    // 外部 signal 触发的中止按调用方自管处理: 原样上抛, 不弹超时提示
+    if (external && external.aborted) throw err
     if (ctl && err instanceof DOMException && err.name === 'AbortError') {
       const msg = `请求超时（${timeoutSeconds}s）· ${path.split('?')[0]}`
-      if (!quiet) toast(msg, 'error')
+      if (!quiet) {
+        if (isReadRequest) toastReadErrorThrottled(msg, path)
+        else toast(msg, 'error')
+      }
       throw new ApiError(msg, 0)
     }
     throw err
   } finally {
     if (timer !== undefined) window.clearTimeout(timer)
+    if (onExternalAbort && external) external.removeEventListener('abort', onExternalAbort)
   }
   if (!res.ok) {
     let detail = ''
@@ -100,7 +135,10 @@ async function request<T>(path: string, init?: RequestOptions): Promise<T> {
     } catch { /* ignore */ }
     const msg = detail || `${res.status} ${res.statusText}`
     // 401 (未登录/会话过期) 不弹 toast — 由全局认证拦截器统一跳登录页, 避免刷屏
-    if (res.status !== 401 && !quiet) toast(msg, 'error')
+    if (res.status !== 401 && !quiet) {
+      if (isReadRequest) toastReadErrorThrottled(msg, path)
+      else toast(msg, 'error')
+    }
     const retryAfter = Number(res.headers.get('Retry-After'))
     throw new ApiError(msg, res.status, retryAfter > 0 && Number.isFinite(retryAfter) ? retryAfter * 1000 : undefined)
   }
@@ -3120,7 +3158,7 @@ export const api = {
     const timer = setTimeout(() => controller.abort(), 360_000)
     return request<DataSourcesResponse & { install_ok: boolean; install_message: string }>(
       `/api/settings/plugins/${encodeURIComponent(name)}/install`,
-      { method: 'POST', signal: controller.signal },
+      { method: 'POST', signal: controller.signal, noTimeout: true },
     ).finally(() => clearTimeout(timer))
   },
   uninstallPlugin: (name: string) =>
@@ -3274,7 +3312,7 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ watchlist_groups_in_nav: enabled }),
     }),
-  quoteStatus: () =>
+  quoteStatus: (signal?: AbortSignal) =>
     request<{
       enabled: boolean
       running: boolean
@@ -3301,7 +3339,7 @@ export const api = {
       fetch_over_interval_count?: number
       fetch_success_count?: number
       fetch_no_update_count?: number
-    }>('/api/intraday/status'),
+    }>('/api/intraday/status', { signal }),
   quoteInterval: () =>
     request<{ interval: number; min_interval: number; max_interval: number }>(
       '/api/settings/preferences/quote-interval',
@@ -3743,6 +3781,7 @@ export const api = {
       body: fd,
       signal,
       quiet,
+      noTimeout: true,
     })
   },
   watchlistImportCsv: (file: File, signal?: AbortSignal, quiet = false) => {
@@ -3753,6 +3792,7 @@ export const api = {
       body: fd,
       signal,
       quiet,
+      noTimeout: true,
     })
   },
   watchlistImportCodes: (text: string, signal?: AbortSignal) =>
@@ -3760,6 +3800,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ text }),
       signal,
+      noTimeout: true,
     }),
   watchlistRemove: (symbol: string) =>
     request<{ symbols: WatchlistEntry[] }>(
@@ -4211,12 +4252,12 @@ export const api = {
   /** 手动停止一个 running/pending 的同步任务 (协作式: 当前分块完成后线程自行退出) */
   pipelineJobCancel: (id: string) =>
     request<{ cancelled: string }>(`/api/pipeline/jobs/${id}/cancel`, { method: 'POST' }),
-  pipelineJobs: (limit = 20) =>
+  pipelineJobs: (limit = 20, signal?: AbortSignal) =>
     request<{ active_id: string | null; jobs: PipelineJobSummary[] }>(
-      `/api/pipeline/jobs?limit=${limit}`,
+      `/api/pipeline/jobs?limit=${limit}`, { signal },
     ),
 
-  dataStatus: () => request<DataStatus>('/api/data/status'),
+  dataStatus: (signal?: AbortSignal) => request<DataStatus>('/api/data/status', { signal }),
   dataIntegrity: () => request<{
     report: IntegrityReport | null
     blocking_assets?: IntegrityAsset[]
@@ -4398,7 +4439,7 @@ export const api = {
   resourcesList: () => request<{ items: TransferResource[] }>('/api/definitions/resources'),
   resourcesExportPreview: (resources: ResourceRef[], signal?: AbortSignal) =>
     request<ResourceTransferPreview>('/api/definitions/resources/export/preview', {
-      method: 'POST', body: JSON.stringify({ resources }), signal, quiet: true,
+      method: 'POST', body: JSON.stringify({ resources }), signal, quiet: true, noTimeout: true,
     }),
   resourcesExport: (resources: ResourceRef[], revision?: string) =>
     request<Blob>('/api/definitions/resources/export', {
@@ -5187,7 +5228,7 @@ export const api = {
     request<{ ok: boolean; generated: number }>('/api/monitor-rules/seed', { method: 'POST' }),
 
   // ===== Alerts (触发记录) =====
-  alertsList: (params?: { days?: number; limit?: number; source?: string; type?: string; extColumns?: string }) => {
+  alertsList: (params?: { days?: number; limit?: number; source?: string; type?: string; extColumns?: string }, signal?: AbortSignal) => {
     const qs = new URLSearchParams()
     if (params?.days) qs.set('days', String(params.days))
     if (params?.limit) qs.set('limit', String(params.limit))
@@ -5195,7 +5236,7 @@ export const api = {
     if (params?.type) qs.set('type', params.type)
     if (params?.extColumns) qs.set('ext_columns', params.extColumns)
     const s = qs.toString()
-    return request<{ alerts: AlertEvent[]; total: number }>(`/api/alerts${s ? `?${s}` : ''}`)
+    return request<{ alerts: AlertEvent[]; total: number }>(`/api/alerts${s ? `?${s}` : ''}`, { signal })
   },
 
   alertsClear: () =>

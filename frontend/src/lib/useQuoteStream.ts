@@ -56,6 +56,13 @@ export function useQuoteStreamStatus(): QuoteStreamStatus {
 export { setFocusSymbol, clearFocusSymbol } from './quote-focus'
 import { focusSymbols } from './quote-focus'
 
+// 焦点股当日行拉取节流: expert 档 SSE ~1s 一拍, 上面每个 tick 对每只焦点股发
+// 一次 kline-latest 独立往返, 长开个股弹窗即持续 1 req/s。按 symbol 记录上次
+// 拉取时刻, 窗口内的后续 tick 跳过 (蜡烛保持 4s 粒度的实时感; 默认 6s 档不受
+// 影响)。模块级 map, SSE 重连不清零 (时间窗语义); 规模兜底超出即清空。
+const _focusKlineFetchedAt = new Map<string, number>()
+const _FOCUS_KLINE_MIN_INTERVAL_MS = 4_000
+
 /**
  * 全局 SSE hook: 监听后端行情更新推送 + 策略监控通知。
  *
@@ -184,8 +191,13 @@ export function useQuoteStream(
           invalidatePrefixes(SSE_INVALIDATE_PREFIXES)
         }
         // 焦点股票日K增量刷新: 只取内存中的当日行并合并缓存尾部。
-        if (document.visibilityState !== 'hidden') for (const symbol of focusSymbols()) {
-          void qc.fetchQuery({ ...klineDailyLatestQueryOptions(symbol), staleTime: 0 })
+        if (document.visibilityState !== 'hidden') {
+          const now = Date.now()
+          if (_focusKlineFetchedAt.size > 200) _focusKlineFetchedAt.clear()
+          for (const symbol of focusSymbols()) {
+            if (now - (_focusKlineFetchedAt.get(symbol) ?? 0) < _FOCUS_KLINE_MIN_INTERVAL_MS) continue
+            _focusKlineFetchedAt.set(symbol, now)
+            void qc.fetchQuery({ ...klineDailyLatestQueryOptions(symbol), staleTime: 0 })
             .then((latest) => {
               if (!focusSymbols().includes(symbol)) return
               const latestDate = latest.row ? String(latest.row.date).slice(0, 10) : ''
@@ -203,6 +215,7 @@ export function useQuoteStream(
               }
             })
             .catch(() => {})
+          }
         }
       })
 
@@ -236,7 +249,7 @@ export function useQuoteStream(
               handleAlerts(alerts)
               // 实时刷新触发记录列表 + 监控中心徽标
               qc.invalidateQueries({ queryKey: ['alerts'] })
-              qc.invalidateQueries({ queryKey: ['alerts-total'] })
+              qc.invalidateQueries({ queryKey: QK.alertsTotal })
             }
         } catch {
           // 忽略解析错误

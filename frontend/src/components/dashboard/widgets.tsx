@@ -9,6 +9,7 @@ import { useQuery } from '@tanstack/react-query'
 import { motion } from 'framer-motion'
 import { ArrowDownRight, ArrowUpRight, Flame } from 'lucide-react'
 import { api, type MarketSnapshotRow, type OverviewDimensionRankItem, type OverviewMarket, type AlertEvent } from '@/lib/api'
+import { QK } from '@/lib/queryKeys'
 import { fmtBigNum, fmtPct } from '@/lib/format'
 import { dimensionKindForSourceField, type DimensionMembersTarget } from '@/components/DimensionMembersDialog'
 import { cn } from '@/lib/cn'
@@ -383,9 +384,11 @@ export function MonitorWidget({ onStockClick, activeSymbol }: {
   const navigate = useNavigate()
   const customNames = useCustomSignalNames()
   const alerts = useQuery({
-    queryKey: ['alerts', ''],
-    queryFn: () => api.alertsList({ days: 7, limit: 10 }),
-    refetchInterval: 10000,
+    queryKey: QK.alerts(),
+    queryFn: ({ signal }) => api.alertsList({ days: 7, limit: 10 }, signal),
+    // SSE (strategy_alert) 是主通道: 事件到达即失效本键。轮询只作断线兜底,
+    // 与项目其他兜底口径 (30s/60s) 对齐, 不再 10s 空转重拉 + 重放动画列表。
+    refetchInterval: 60000,
   })
   const events: AlertEvent[] = alerts.data?.alerts ?? []
   // 切股导航列表: 有 symbol 的触发记录

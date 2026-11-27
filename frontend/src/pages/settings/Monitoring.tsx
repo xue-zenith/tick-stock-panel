@@ -63,7 +63,7 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
   const [minuteRefreshIntervalDraft, setMinuteRefreshIntervalDraft] = useState(minuteRefreshInterval)
   // 盘中增量服务状态 (15s 轮询; 无服务时 available=false)
   const refreshStatus = useQuery({
-    queryKey: ['minute-refresh-status'],
+    queryKey: QK.minuteRefreshStatus,
     queryFn: api.minuteRefreshStatus,
     refetchInterval: 15000,
   })

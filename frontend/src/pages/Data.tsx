@@ -93,7 +93,7 @@ export function Data() {
 
   const history = useQuery({
     queryKey: QK.pipelineJobs,
-    queryFn: () => api.pipelineJobs(15),
+    queryFn: ({ signal }) => api.pipelineJobs(15, signal),
     refetchInterval: activeJobId ? false : 60_000,
   })
 

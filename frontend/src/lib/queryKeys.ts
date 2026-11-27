@@ -73,7 +73,10 @@ export const QK = {
   screenerCachedSummary: ['screener-cached', 'summary'] as const,
   screenerCachedResult: (strategyId: string, asOf?: string, ext?: string) => ['screener-cached', 'strategy', strategyId, asOf ?? '', ext ?? ''] as const,
   screenerCached:       (asOf?: string, ext?: string) => ['screener-cached', 'all', asOf ?? '', ext ?? ''] as const,
-  screenerKlineBatch:   (symbols: string) => ['screener-kline-batch', symbols] as const,
+  // 不嵌全量标的串 (与 watchlistKlineBatch 同理): 千级结果键串 8-12KB, 结果集
+  // 进出 1 只即换 key 整批重拉且新旧两份缓存共存。单键 + 渲染结果收敛重拉
+  // (见 Screener 的集合变化失效逻辑), 仅天数变化换 key。
+  screenerKlineBatch:   (days: number) => ['screener-kline-batch', days] as const,
   /** 扩展列迷你图: 列集 (含显示周期和天数) + 日期 + 标的集。 */
   extSeriesAll:        ['ext-series'] as const,
   extSeries:           (colsKey: string, date?: string | null, symbolsKey?: string) => ['ext-series', colsKey, date ?? '', symbolsKey ?? ''] as const,
@@ -113,6 +116,10 @@ export const QK = {
   minuteGaps:           ['minute-gaps'] as const,
   pipelineJobs:         ['pipeline-jobs'] as const,
   pipelineJob:          (id: string) => ['pipeline-job', id] as const,
+  /** 盘中分钟增量服务健康状态 (Screener / 监控设置页共享同一缓存) */
+  minuteRefreshStatus:  ['minute-refresh-status'] as const,
+  /** 触发记录总数 (监控中心徽标; SSE strategy_alert 事件即时失效) */
+  alertsTotal:          ['alerts-total'] as const,
   extData:              ['ext-data'] as const,
   extDataRows:          (id: string, date?: string, limit?: number, columns?: string) => ['ext-data-rows', id, date, limit, columns] as const,
   dimensionMembers:     (id: string, field: string, value: string, date?: string) => ['dimension-members', id, field, value, date] as const,

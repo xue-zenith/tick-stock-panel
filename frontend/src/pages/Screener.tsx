@@ -600,14 +600,30 @@ export function Screener() {
     [displayRows],
   )
   const resultSymbolsKey = dailyKSymbols.join(',')
+  // 单键 + 结果集收敛 (与 watchlistKlineBatch 同模式): 结果集进出标的不再换 key
+  // 生成双份缓存; 请求集合由渲染结果收敛 — 集合变化时 1s 防抖失效重拉, 集合
+  // 稳定 (多数轮询轮次) 时零请求。
   const klineBatch = useQuery({
-    queryKey: QK.screenerKlineBatch(`${resultSymbolsKey}|${candleDays}`),
+    queryKey: QK.screenerKlineBatch(candleDays),
     // 后端单次 symbols 上限 400, 千级行结果按 300/块分块拉取合并
-    queryFn: () => fetchDailyBatchChunked(dailyKSymbols, candleDays),
+    queryFn: () => {
+      lastFetchedSymbolsKeyRef.current = resultSymbolsKey
+      return fetchDailyBatchChunked(dailyKSymbols, candleDays)
+    },
     enabled: dailyKVisible && dailyKSymbols.length > 0,
     staleTime: 5 * 60_000,
     placeholderData: previousData => previousData,
   })
+  const lastFetchedSymbolsKeyRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!dailyKVisible || !klineBatch.isSuccess) return
+    if (resultSymbolsKey === lastFetchedSymbolsKeyRef.current) return
+    // 拉取失败时也要能重试 (isError 变化触发本 effect)
+    const t = setTimeout(() => {
+      if (resultSymbolsKey !== lastFetchedSymbolsKeyRef.current) klineBatch.refetch()
+    }, 1000)
+    return () => clearTimeout(t)
+  }, [resultSymbolsKey, dailyKVisible, klineBatch.isSuccess, klineBatch.isError, klineBatch.refetch])
   const klineData = dailyKVisible ? (klineBatch.data?.data ?? {}) : {}
 
   // 分时列是否启用 → 决定是否加载批量分时数据 (需 kline.minute.batch 能力)
@@ -620,7 +636,7 @@ export function Screener() {
   // 全量分钟服务健康 (freshness 契约): 健康时本地分区按配置间隔持续落盘,
   // 分时读本地不受批量上限约束 → 不截断 + prefer_local; 与监控设置页共享缓存
   const refreshStatus = useQuery({
-    queryKey: ['minute-refresh-status'],
+    queryKey: QK.minuteRefreshStatus,
     queryFn: api.minuteRefreshStatus,
     refetchInterval: 15000,
   })

@@ -853,6 +853,7 @@ export function Watchlist() {
   const groupList = useQuery({
     queryKey: QK.watchlistGroups,
     queryFn: api.watchlistGroups,
+    staleTime: 60_000, // 分组慢变, 与 Layout 同键同口径; 增删改由 mutation 失效
   })
   const groups = useMemo(() => groupList.data?.groups ?? [], [groupList.data?.groups])
   const activeGroupId = selectedGroup === 'all' || selectedGroup === 'ungrouped'
