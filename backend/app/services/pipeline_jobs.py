@@ -363,8 +363,11 @@ class JobStore:
             return self._read_file(job_id)
 
     def list_recent(self, limit: int = 20) -> list[dict[str, Any]]:
-        # 合并: 内存中的活跃 job + 磁盘文件
-        all_jobs: list[dict[str, Any]] = list(self._active_jobs.values())
+        # 合并: 内存中的活跃 job + 磁盘文件。dict.values() 遍历必须持锁快照,
+        # 否则与 progress()/succeed()/fail() 的并发增删交织会抛
+        # "dictionary changed size during iteration" (前端 1-2s 轮询必现窗口)。
+        with self._lock:
+            all_jobs: list[dict[str, Any]] = list(self._active_jobs.values())
         all_jobs.extend(self._job_files_sorted())
         # 按 started_at 从新到旧排序,去重(理论上不会有重复)
         seen: set[str] = set()
