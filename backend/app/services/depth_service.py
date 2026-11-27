@@ -55,12 +55,17 @@ DEFAULT_RANGE = (10.0, 120.0)
 INTERVAL_HARD_MIN = 10.0
 INTERVAL_HARD_MAX = 300.0
 
+# 涨跌停计数复用窗口 (秒): 轮询间隔下限 10s, 窗口内同周期重复调用直接复用
+_LIMIT_COUNT_TTL_S = 5.0
+
 
 class DepthService:
     """五档盘口 sealed 服务 — 单例。"""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        # 涨跌停计数 TTL 缓存 (见 _count_limit_stocks)
+        self._limit_count_cache: tuple[float, int] | None = None
         # 拉取+定版串行锁 (镜像 quote_service._fetch_lock): _fetch_and_seal 可能同时被
         # 请求线程 (run_once persist=True)、轮询线程、盘后 finalize 触发, 都写同一 parquet,
         # 无锁会交叉写坏文件。_lock 只护内存缓存, 此锁护整段 fetch+seal。
@@ -98,7 +103,12 @@ class DepthService:
     # ================================================================
 
     def boot_check(self) -> None:
-        """启动补跑: 当天 depth5 文件不存在则 finalize 一次; 已存在则恢复内存缓存。"""
+        """启动补跑: 当天 depth5 文件不存在则后台 finalize 一次; 已存在则恢复内存缓存。
+
+        finalize 是按批节流的全市场网络拉取 (最坏可达分钟级), 放后台线程执行,
+        不阻塞 lifespan (否则端口绑定被推迟, 桌面版表现为启动长时间白屏);
+        内存缓存恢复只读本地 parquet, 保持同步。
+        """
         if not self._has_capability():
             logger.info("depth sealed: %s 不可用, 跳过启动补跑", self._capability_label())
             return
@@ -107,7 +117,12 @@ class DepthService:
             # parquet 已存在: 恢复内存缓存(避免重启后每次查询都读 parquet)
             self._restore_from_parquet(today)
             return
-        logger.info("depth sealed: 启动补跑今天定版")
+        logger.info("depth sealed: 启动补跑今天定版 (后台)")
+        threading.Thread(
+            target=self._boot_finalize, daemon=True, name="depth-boot-finalize",
+        ).start()
+
+    def _boot_finalize(self) -> None:
         try:
             self.finalize()
         except Exception as e:  # noqa: BLE001
@@ -577,17 +592,24 @@ class DepthService:
         return actual, taken_over, user_interval
 
     def _count_limit_stocks(self) -> int:
-        """数当前涨跌停股总数(供节流计算)。"""
-        if not self._repo:
-            return 0
-        enriched, _ = self._repo.get_enriched_latest()
-        if enriched.is_empty():
-            return 0
+        """数当前涨跌停股总数(供节流计算)。
+
+        单个轮询周期内被调用 3 次 (轮询计数 / 间隔计算) 且结果必然相同;
+        按 TTL 复用, 避免同周期对全市场 enriched 重复做 4 次 filter 物化。
+        """
+        now = time.monotonic()
+        cached = getattr(self, "_limit_count_cache", None)
+        if cached is not None and now - cached[0] < _LIMIT_COUNT_TTL_S:
+            return cached[1]
         n = 0
-        if "signal_limit_up" in enriched.columns:
-            n += enriched.filter(pl.col("signal_limit_up").fill_null(False)).height
-        if "signal_limit_down" in enriched.columns:
-            n += enriched.filter(pl.col("signal_limit_down").fill_null(False)).height
+        if self._repo:
+            enriched, _ = self._repo.get_enriched_latest()
+            if not enriched.is_empty():
+                if "signal_limit_up" in enriched.columns:
+                    n += enriched.filter(pl.col("signal_limit_up").fill_null(False)).height
+                if "signal_limit_down" in enriched.columns:
+                    n += enriched.filter(pl.col("signal_limit_down").fill_null(False)).height
+        self._limit_count_cache = (now, n)
         return n
 
     # ================================================================

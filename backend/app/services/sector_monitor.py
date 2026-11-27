@@ -6,6 +6,7 @@ import logging
 import math
 import re
 import threading
+import time
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -22,6 +23,12 @@ _VALUE_SEP = re.compile(r"[\u3001,\uff0c;\uff1b|]+")
 _NULL_VALUES = {"nan", "none", "null", "<na>", "n/a", "-"}
 _HISTORY_SECONDS = 31 * 60
 _WINDOW_TOLERANCE_SECONDS = 90
+# ext 板块数据变化低频; 签名本身是 rglob+stat 的全量磁盘扫描, 不能跟随行情
+# 轮询每 tick 执行, 限频后数据变化最多延迟一个窗口被发现。
+_SIGNATURE_TTL_SECONDS = 30.0
+# 快照行只消费这几列 (_index_snapshot / _dimension_snapshot), 物化前先收窄,
+# 避免对全市场 enriched (~5500 行 × 百余列) 做 to_dicts 全列展开。
+_SNAPSHOT_COLUMNS = ("symbol", "change_pct", "name", "close", "last_price")
 
 
 def _finite(value: Any) -> float | None:
@@ -64,9 +71,10 @@ class SectorMonitorService:
         ] = ({kind: [] for kind in SECTOR_KINDS}, {}, {})
         self._history: dict[str, deque[tuple[float, float]]] = {}
         self._history_day: str | None = None
-        # 目录重建提交锁: API 线程与行情轮询线程并发 _ensure_catalog 时,
+        # 目录提交锁: API 线程与行情轮询线程并发 _ensure_catalog 时,
         # 构建在锁外, 提交 (签名+快照) 在锁内整组完成, 防止同签名双写交错。
         self._catalog_lock = threading.Lock()
+        self._signature_checked_at: float | None = None
 
     def list_targets(self) -> dict[str, list[dict]]:
         self._ensure_catalog()
@@ -134,7 +142,15 @@ class SectorMonitorService:
         return snapshots
 
     def _ensure_catalog(self) -> None:
+        # 签名 = rglob+stat 全量磁盘扫描, 按 TTL 限频: 窗口内直接认为未变化。
+        now = time.monotonic()
+        if (
+            self._signature_checked_at is not None
+            and now - self._signature_checked_at < _SIGNATURE_TTL_SECONDS
+        ):
+            return
         signature = self._data_signature()
+        self._signature_checked_at = now
         if signature == self._catalog_signature:
             return
         catalog = {kind: [] for kind in SECTOR_KINDS}
@@ -280,8 +296,11 @@ class SectorMonitorService:
     def _row_map(df: pl.DataFrame, *, index_values_are_percent: bool) -> dict[str, dict]:
         if df.is_empty() or "symbol" not in df.columns:
             return {}
+        # 只 select 快照实际消费的列再物化; 缺失列在 dict 里同样表现为 get -> None,
+        # 与全列展开行为一致 (盘中热路径: 全市场帧按 tick 到达)。
+        columns = [name for name in _SNAPSHOT_COLUMNS if name in df.columns]
         rows: dict[str, dict] = {}
-        for row in df.to_dicts():
+        for row in df.select(columns).to_dicts():
             symbol = str(row.get("symbol") or "").strip().upper()
             if not symbol:
                 continue

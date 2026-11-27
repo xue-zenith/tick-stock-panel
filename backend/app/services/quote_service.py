@@ -278,6 +278,20 @@ def _monitor_name_map(repo) -> dict[str, str]:
     return {s: n for s, n in repo.get_name_map().items() if n}
 
 
+def _etf_symbol_set(repo) -> set[str]:
+    """已缓存 ETF symbol 集合。优先走 repo memo; 测试替身/最小实例只提供
+    get_etf_instruments() 时回退原路径 (每轮一次 to_list, 行为不变)。"""
+    if repo is None:
+        return set()
+    getter = getattr(repo, "get_etf_symbol_set", None)
+    if callable(getter):
+        return set(getter())
+    etf_inst = repo.get_etf_instruments()
+    if etf_inst.is_empty() or "symbol" not in etf_inst.columns:
+        return set()
+    return set(etf_inst["symbol"].cast(pl.Utf8).to_list())
+
+
 class QuoteService:
     """全局实时行情服务 — 单例。"""
 
@@ -574,10 +588,15 @@ class QuoteService:
         # 实时行情刷新后清空总览聚合缓存, 使看板 (overview-market) 在 SSE 触发的
         # 重取中拿到最新指数/聚合值。与 _broadcast 同时进行, 与侧栏 /intraday/indices
         # (无缓存, 直读实时缓存) 行为对齐, 避免看板落后于侧栏。
+        # 总览重建是全市场级重计算; 失效按缓存 TTL 限频, 同一窗口内的后续 tick
+        # 不再穿透 (看板数据仍按 TTL 边界刷新, 与端点自身的 5s 缓存语义一致)。
         # 延迟导入规避 services <-> api 层循环依赖。
-        from app.api.overview import invalidate_overview_cache
+        from app.api.overview import _CACHE_TTL, invalidate_overview_cache
 
-        invalidate_overview_cache()
+        now = time.monotonic()
+        if now - getattr(self, "_overview_invalidate_at", 0.0) >= _CACHE_TTL:
+            self._overview_invalidate_at = now
+            invalidate_overview_cache()
         with self._lock:
             self._quote_revision += 1
         for sub in self._snapshot_subscribers():
@@ -901,7 +920,10 @@ class QuoteService:
                 return False
             from app.services import preferences
 
-            demand = tuple((a, tuple(sorted(s))) for a, s in self._wanted_quotes().items())
+            # 同一轮内复用同一份需求集合 (含 quote_demand stat/租约合并), 传给
+            # _fetch_full_market_quotes, 避免每轮重复计算两次。
+            demand_map = self._wanted_quotes()
+            demand = tuple((a, tuple(sorted(s))) for a, s in demand_map.items())
             key = (final, final_boundary_ms, preferences.data_source_stamp(), demand)
             completed = getattr(self, "_last_quote_completed", 0.)
             if (getattr(self, "_last_quote_key", None) == key
@@ -910,7 +932,9 @@ class QuoteService:
             before = self._fetched_at
             if final:
                 logger.info("最终行情同步开始")
-            snapshot = self._fetch_full_market_quotes(final_boundary_ms=final_boundary_ms)
+            snapshot = self._fetch_full_market_quotes(
+                final_boundary_ms=final_boundary_ms, demand=demand_map,
+            )
             updated = self._fetched_at > before
             with self._lock:
                 self._fetch_outcomes.append(updated)
@@ -925,11 +949,15 @@ class QuoteService:
         return updated
 
     def _fetch_full_market_quotes(
-        self, final_boundary_ms: int | None = None
+        self,
+        final_boundary_ms: int | None = None,
+        *,
+        demand: dict[str, set[str]] | None = None,
     ) -> tuple[pl.DataFrame, pl.DataFrame | None] | None:
         """拉取全市场行情 → 写 daily + 计算 enriched + 更新缓存。
 
         返回 (daily_df, quote_extra) 快照供调用方在锁外评估监控; 空/失败轮返回 None。
+        demand: 调用方同轮已算好的需求集合; None 时自行计算 (直接调用路径)。
         """
         from app.services import preferences
 
@@ -938,7 +966,8 @@ class QuoteService:
         configured = str(preferences.load().get("realtime_data_provider") or "").strip().lower()
         if configured and configured != "tickflow" and provider_name == "tickflow":
             provider_name = configured
-        demand = self._wanted_quotes()
+        if demand is None:
+            demand = self._wanted_quotes()
         if provider_name != "tickflow":
             from app.data_providers import custom as custom_sources
             if custom_sources.provider_has_dataset(provider_name, "realtime"):
@@ -1021,11 +1050,7 @@ class QuoteService:
             # 指数监控规则标的并入显式拉取 (quotes.get 按码覆盖)
             monitor_index_symbols = self._collect_monitor_index_symbols()
             all_index_symbols.update(monitor_index_symbols)
-            all_etf_symbols = set()
-            if self._repo:
-                etf_inst = self._repo.get_etf_instruments()
-                if not etf_inst.is_empty() and "symbol" in etf_inst.columns:
-                    all_etf_symbols = set(etf_inst["symbol"].cast(pl.Utf8).to_list())
+            all_etf_symbols = _etf_symbol_set(self._repo)
 
             universes: list[str] = []
             if preferences.get_realtime_pull_stock():
@@ -1155,11 +1180,7 @@ class QuoteService:
 
         all_index_symbols.update(BENCHMARK_INDEX_SYMBOLS)
         all_index_symbols.update(self._collect_monitor_index_symbols())
-        all_etf_symbols = set()
-        if self._repo:
-            etf_inst = self._repo.get_etf_instruments()
-            if not etf_inst.is_empty() and "symbol" in etf_inst.columns:
-                all_etf_symbols = set(etf_inst["symbol"].cast(pl.Utf8).to_list())
+        all_etf_symbols = _etf_symbol_set(self._repo)
 
         if not records:
             logger.warning("行情数据为空")
@@ -1713,13 +1734,15 @@ class QuoteService:
                     from app.strategy import paper as paper_trading
                     from app.strategy import paper_auto
                     data_dir = self._app_state.repo.store.data_dir
+                    account_ids = paper_trading.list_account_ids(data_dir)
+                    # 无账户时跳过全市场快照构建 (5500 项 zip), 每 tick 恒定开销。
                     snapshot = dict(zip(
                         enriched_today["symbol"].to_list(),
                         enriched_today["raw_close"].to_list(),
                         strict=False,
-                    ))
+                    )) if account_ids else {}
                     paper_events: list[dict] = []
-                    for acc_id in paper_trading.list_account_ids(data_dir):
+                    for acc_id in account_ids:
                         paper_events.extend(
                             paper_trading.evaluate_intraday(data_dir, snapshot, account_id=acc_id))
                         # short_blade 专属分钟执行器：严格按账户隔离，避免通用日线

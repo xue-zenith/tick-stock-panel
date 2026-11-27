@@ -22,7 +22,6 @@ from app.services.events import bus, sse_format
 router = APIRouter(prefix="/api/events", tags=["events"])
 
 _HEARTBEAT_S = 15.0
-_POLL_S = 0.5
 
 
 @router.post("/ticket")
@@ -77,12 +76,15 @@ async def event_stream(ticket: str = ""):
             last_send = time.monotonic()
             while True:
                 try:
-                    event = q.get_nowait()
+                    # 阻塞等待替代 0.5s 忙轮询: 事件到达即刻唤醒 (送达延迟从
+                    # 最高 0.5s 降到毫秒级), 空闲连接不再每 0.5s 空转一次;
+                    # 超时即为心跳检查点。get 在工作线程阻塞, 客户端断开时
+                    # 该 await 随任务取消, 线程最迟在超时后归还。
+                    event = await asyncio.to_thread(q.get, timeout=_HEARTBEAT_S)
                 except queue.Empty:
                     if time.monotonic() - last_send >= _HEARTBEAT_S:
                         yield ": ping\n\n"  # SSE 注释帧 — 保活, 不产生 EventSource 事件
                         last_send = time.monotonic()
-                    await asyncio.sleep(_POLL_S)
                     continue
                 if event["scope"] in allowed:
                     yield sse_format(event)

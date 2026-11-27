@@ -1389,9 +1389,16 @@ class MonitorRuleEngine:
         notify_events = set(rule.get("notify_events") or ("pool_entry", "pool_exit"))
         sname = s.meta.get("name", "") or s.meta.get("id", sid)
         row_map: dict[str, dict] = {r["symbol"]: r for r in result.rows}
+        # 名称兜底: 下游只读 row["name"] (缺失时回退 self._name_map)。全市场帧
+        # (~5500 行 × 百余列) 不做 iter_rows 全列展开, 列式取 symbol/name 两列即可。
         try:
-            for row in df.iter_rows(named=True):
-                row_map.setdefault(str(row.get("symbol", "")), row)
+            if "symbol" in df.columns and "name" in df.columns:
+                for symbol, name in zip(
+                    df["symbol"].to_list(), df["name"].to_list(), strict=False,
+                ):
+                    key = str(symbol)
+                    if key and key not in row_map:
+                        row_map[key] = {"name": name}
         except Exception:  # noqa: BLE001
             pass
 
