@@ -268,3 +268,74 @@ def test_cached_result_overlays_live_quotes(monkeypatch, tmp_path):
     assert row["change_pct"] == 0.04483
     assert row["score"] == 50.0
     assert payload["today_ever_rows"]["002543.SZ"]["close"] == 8.39
+
+
+# ---------------------------------------------------------------------------
+# /cached 大响应 gzip 传输压缩 (与 kline 批量端点同一 _gzip_payload 助手)
+# ---------------------------------------------------------------------------
+
+def test_cached_gzip_roundtrip_matches_plain_payload(monkeypatch, tmp_path):
+    """声明 Accept-Encoding: gzip 的客户端拿到压缩响应, 内容与明文路径一致。"""
+    import gzip
+    import json as _json
+
+    from fastapi.responses import Response
+
+    cached = {
+        "as_of": "2026-07-20",
+        "results": {
+            f"strategy_{i:02d}": {
+                "as_of": "2026-07-20",
+                "total": 200,
+                "rows": [
+                    {
+                        "symbol": f"{600000 + j}.SH",
+                        "close": 7.8 + j * 0.01,
+                        "name": f"股票{j}",
+                        "score": 50.0 + (j % 50),
+                    }
+                    for j in range(200)
+                ],
+            }
+            for i in range(8)
+        },
+        "updated_at": 1,
+    }
+    monkeypatch.setattr(screener_api.strategy_cache, "read_cache", lambda *_a: cached)
+    monkeypatch.setattr(screener_api, "_load_ext_value_maps", lambda *_a, **_k: {})
+
+    state = _request(tmp_path, live=pl.DataFrame(), live_date=None).app.state
+    gzip_req = SimpleNamespace(headers={"accept-encoding": "gzip"}, app=SimpleNamespace(state=state))
+
+    plain = screener_api.get_cached(
+        _request(tmp_path, live=pl.DataFrame(), live_date=None), ext_columns=None,
+    )
+    resp = screener_api.get_cached(gzip_req, ext_columns=None)
+
+    assert isinstance(resp, Response)
+    assert resp.headers["content-encoding"] == "gzip"
+    assert resp.media_type == "application/json"
+    decoded = _json.loads(gzip.decompress(resp.body))
+    assert decoded == plain
+
+
+def test_cached_stays_plain_without_gzip_accept(monkeypatch, tmp_path):
+    """未声明 gzip 的客户端仍拿 dict (FastAPI 正常序列化), 行为不变。"""
+    cached = {
+        "as_of": "2026-07-20",
+        "results": {
+            "strategy_a": {
+                "as_of": "2026-07-20",
+                "total": 1,
+                "rows": [{"symbol": "000001.SZ", "close": 8.23}],
+            },
+        },
+        "updated_at": 1,
+    }
+    monkeypatch.setattr(screener_api.strategy_cache, "read_cache", lambda *_a: cached)
+
+    payload = screener_api.get_cached(
+        _request(tmp_path, live=pl.DataFrame(), live_date=None), ext_columns=None,
+    )
+    assert isinstance(payload, dict)
+    assert payload["results"]["strategy_a"]["rows"][0]["close"] == 8.23
