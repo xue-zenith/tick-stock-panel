@@ -215,11 +215,41 @@ def test_discovery_after_an_earlier_batch_write_keeps_publication_blocked(env, m
     initial = report(env)
     with pytest.raises(ValueError, match="2026-08-31"):
         integrity_check.run_repair(env.repo, object(), initial["id"])
-    assert pipeline.enriched_publication_incomplete(env.root, env.asset)
+    # 计算阶段失败不再产生部分写入 (窄表 spill 在全部批次成功前不落 enriched),
+    # 发布标记保持 ready; 读取保护由 daily_health 的未重算 issue 承担 (下方
+    # assert_usable), 重跑修补从头重算, 幂等收敛。部分写入只会出现在最终合并
+    # 阶段 (见 test_partial_merge_write_keeps_publication_blocked)。
+    assert not pipeline.enriched_publication_incomplete(env.root, env.asset)
     pending = integrity_check.latest_report(env.root)
     assert next(i for i in pending["issues"] if i["date"] == OLD.isoformat())["symbols"] == [env.other]
     with pytest.raises(daily_health.DailyIntegrityError):
         daily_health.assert_usable(env.root, env.asset)
     assert integrity_check.run_repair(env.repo, object(), pending["id"])["status"] == "clean"
     assert not pipeline.enriched_publication_incomplete(env.root, env.asset)
-    assert env.calls == [(env.asset, OLD, [env.other])]
+
+
+def test_partial_merge_write_keeps_publication_blocked(env, monkeypatch):
+    """最终合并阶段中途失败: 已写日期分区必须保持 fail-closed (发布未完成)。
+
+    窄表 spill 改造后, 部分写入只会出现在逐日期合并阶段 —— 该阶段的失败语义
+    与旧版「批次中途失败留下部分写入」一致: 发布标记保持未完成, 修补重跑接管收敛。
+    """
+    pending, _ = discover(env)
+    original = pipeline.EnrichedPublication.write_parquet
+    write_calls = {"n": 0}
+
+    def flaky(self, df, out):
+        write_calls["n"] += 1
+        if write_calls["n"] > 1:
+            raise OSError("simulated mid-merge failure")
+        original(self, df, out)
+
+    monkeypatch.setattr(pipeline.EnrichedPublication, "write_parquet", flaky)
+    with pytest.raises(OSError, match="mid-merge"):
+        integrity_check.run_repair(env.repo, object(), pending["id"])
+    assert pipeline.enriched_publication_incomplete(env.root, env.asset)
+    monkeypatch.setattr(pipeline.EnrichedPublication, "write_parquet", original)
+    # 中途失败会刷新自检报告, 重试取最新报告 id
+    retried = integrity_check.latest_report(env.root)
+    assert integrity_check.run_repair(env.repo, object(), retried["id"])["status"] == "clean"
+    assert not pipeline.enriched_publication_incomplete(env.root, env.asset)

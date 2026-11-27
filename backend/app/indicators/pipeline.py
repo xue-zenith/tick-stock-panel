@@ -1546,7 +1546,16 @@ def recompute_daily_symbols(
     if not files:
         raise ValueError("没有可用于重算的原始日K")
     raw_scan = scan_daily_parquet(files, cast_options=pl.ScanCastOptions(integer_cast="allow-float"))
-    selected = sorted(set(symbols)) if symbols is not None else raw_scan.select("symbol").unique().collect()["symbol"].to_list()
+    # 区间谓词依赖 polars 词法序与批切片顺序一致: 统一经 polars 排序
+    if symbols is not None:
+        selected = (
+            pl.DataFrame({"symbol": sorted(set(symbols))})
+            .sort("symbol")["symbol"].to_list()
+        )
+    else:
+        selected = raw_scan.select("symbol").unique().sort("symbol").collect(
+            engine="streaming"
+        )["symbol"].to_list()
     if not selected:
         raise ValueError("没有可用于重算的股票")
     factors = _load_factors(root / ("adj_factor_etf" if asset_type == "etf" else "adj_factor") / "all.parquet") if asset_type != "index" else pl.DataFrame()
@@ -1557,10 +1566,20 @@ def recompute_daily_symbols(
                                      claim_wait_s=_PUBLICATION_CLAIM_WAIT_S, purpose="daily_repair")
     written = 0
     total = (len(selected) + batch_size - 1) // batch_size
+    # 原始日K单遍流式排序落盘: 每批不再全量重扫 repair files (IO 放大 = 批次 ×
+    # 全量); 排序文件带 symbol 行组统计, 各批按连续区间谓词裁剪读取
+    spill_dir = root / _STAGING_ROOT / uuid.uuid4().hex
+    spill_dir.mkdir(parents=True, exist_ok=True)
+    out_spill_files: list[str] = []
     try:
+        raw_spill_path = spill_dir / "raw-sorted.parquet"
+        raw_scan.sort(["symbol", "date"]).sink_parquet(raw_spill_path)
+        raw_spill_scan = pl.scan_parquet(raw_spill_path)
         for offset in range(0, len(selected), batch_size):
             batch = selected[offset:offset + batch_size]
-            raw = raw_scan.filter(pl.col("symbol").is_in(batch)).sort(["symbol", "date"]).collect(engine="streaming")
+            raw = raw_spill_scan.filter(
+                (pl.col("symbol") >= batch[0]) & (pl.col("symbol") <= batch[-1])
+            ).collect(engine="streaming")
             bad = data_integrity.invalid_daily_rows(raw)
             if not bad.is_empty():
                 issues = data_integrity.inspect_invalid_history(root, daily_dirname(asset_type), files, bad)
@@ -1581,14 +1600,27 @@ def recompute_daily_symbols(
                 historical_shares=shares.filter(pl.col("symbol").is_in(batch)) if not shares.is_empty() else shares,
             )
             output = _select_storage_cols(enriched.filter(pl.col("date") >= start))
-            written += repo.replace_enriched_rows(asset_type, output, start=start, symbols=batch, publication=publication)
+            # 窄表 spill (按 date,symbol 排序): 全部批次成功后一次按日期合并发布,
+            # 原实现每批对每个受影响日期分区「剔除本批 + 写回」→ 写放大 =
+            # 批次数 × 分区数 (28 批 × ~1200 分区时达亿行级重写)。
+            out_path = spill_dir / f"out-{offset:04d}.parquet"
+            output.sort(["date", "symbol"]).write_parquet(out_path)
+            out_spill_files.append(str(out_path))
+            del raw, enriched, output
             publication.heartbeat()
             if on_batch_done:
                 on_batch_done(offset // batch_size + 1, total)
+        if out_spill_files:
+            written = repo.replace_enriched_rows(
+                asset_type, pl.scan_parquet(out_spill_files), start=start,
+                symbols=selected, publication=publication,
+            )
         publication.commit()
     except BaseException:
         publication.abandon()
         raise
+    finally:
+        shutil.rmtree(spill_dir, ignore_errors=True)
     table = enriched_dirname(asset_type)
     repo.refresh_view("kline_enriched" if asset_type == "stock" else table, str(root / table / "**/*.parquet"))
     repo.invalidate_enriched_asset(asset_type)
@@ -1732,8 +1764,10 @@ def _run_pipeline_impl(data_dir: Path | None = None,
             for nd in new_date_dirs:
                 ds = nd.stem.split("=")[1]
                 new_date_set.add(ds)
+            # 向量化格式化 (Date -> "YYYY-MM-DD"), 不再逐行进 Python (map_elements
+            # 在补多日缺口时是百万行级的解释器开销)
             enriched_new = enriched_new.filter(
-                pl.col("date").map_elements(lambda x: x.isoformat(), return_dtype=pl.Utf8).is_in(list(new_date_set))
+                pl.col("date").dt.to_string("%Y-%m-%d").is_in(new_date_set)
             )
 
             t_new = _t.perf_counter()
@@ -1839,20 +1873,33 @@ def _run_pipeline_impl(data_dir: Path | None = None,
     # 暂存目录在 enriched 树外, 不会被任何 **/*.parquet 业务 glob 扫到
     staging_dir: Path | None = None
     staging_files: list[str] = []
+    # 局部模式 (symbols 非空) 的窄表 spill: 批间只算不写, 循环后按日期流式合并
+    local_spill_files: list[str] = []
+    _sweep_stale_staging(d)
+    # 原始日K排序 spill 目录 (#208 同根): 排序后单文件供各批按 symbol 区间裁剪读取
+    spill_dir = d / _STAGING_ROOT / uuid.uuid4().hex
+    spill_dir.mkdir(parents=True, exist_ok=True)
     if not symbols:
-        _sweep_stale_staging(d)
         staging_dir = d / _STAGING_ROOT / uuid.uuid4().hex
         staging_dir.mkdir(parents=True, exist_ok=True)
 
     try:
+        # ── 单遍流式排序落盘 (外排 sink, 内存有界) ──
+        # 原实现每批从全部 date= 分区重扫 (symbol 谓词无法对按日期分区的文件做
+        # 文件裁剪), IO 放大 = 批次数 × 全数据量 (小内存自适应批次下可达 44×)。
+        # 排序后的单文件带 symbol 行组 min/max 统计, 每批按连续区间谓词读取
+        # 即可按行组裁剪 (batch_syms 是排序后列表的连续切片), 读放大降为 ~1×。
+        spill_path = spill_dir / "raw-sorted.parquet"
+        lf_all.sort(["symbol", "date"]).sink_parquet(spill_path)
+        spill_scan = pl.scan_parquet(spill_path)
         for batch_start in range(0, total_syms, SYM_BATCH):
             batch_end = min(batch_start + SYM_BATCH, total_syms)
             batch_syms = all_symbols[batch_start:batch_end]
 
-            # 只读取本批 symbol 的数据
-            lf_batch = scan_daily_parquet(daily_files, cast_options=_cast)
-            lf_batch = lf_batch.filter(pl.col("symbol").is_in(batch_syms))
-            raw = lf_batch.sort(["symbol", "date"]).collect(engine="streaming")
+            # 只读本批 symbol 的数据 (spill 已按 symbol,date 排序, collect 保持顺序)
+            raw = spill_scan.filter(
+                (pl.col("symbol") >= batch_syms[0]) & (pl.col("symbol") <= batch_syms[-1])
+            ).collect(engine="streaming")
 
             if raw.is_empty():
                 continue
@@ -1881,20 +1928,13 @@ def _run_pipeline_impl(data_dir: Path | None = None,
 
             if not enriched.is_empty():
                 if symbols:
-                    # 局部模式: 直接按日期合并写入
-                    for date_df in _select_storage_cols(enriched).partition_by("date"):
-                        dt = date_df["date"][0]
-                        ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
-                        out = base / f"date={ds}" / "part.parquet"
-                        out.parent.mkdir(parents=True, exist_ok=True)
-                        date_df_storage = _select_storage_cols(date_df)
-                        if out.exists():
-                            existing = pl.read_parquet(out)
-                            existing = existing.filter(~pl.col("symbol").is_in(batch_syms))
-                            date_df_storage = pl.concat([existing, date_df_storage], how="diagonal_relaxed")
-                        date_df_storage = date_df_storage.sort(["symbol"])
-                        publication.write_parquet(date_df_storage, out)
-                        written += date_df_storage.height
+                    # 局部模式: 批间只落 spill (按 date,symbol 排序 → 按日期
+                    # 谓词读取可裁剪行组), 循环后一次按日期合并写入 —— 原实现
+                    # 每批对同一分区「剔除本批 + 写回」, symbols 分 N 批即每
+                    # 分区重写 N 遍 (写放大 = 批次数 × 分区数)。
+                    out = spill_dir / f"out-{batch_start // SYM_BATCH:04d}.parquet"
+                    _select_storage_cols(enriched).sort(["date", "symbol"]).write_parquet(out)
+                    local_spill_files.append(str(out))
                 else:
                     # 全量模式: 写单批暂存文件 (按 date,symbol 排序 →
                     # 合并期 parquet 行组统计可按日期裁剪), 随即释放本批内存
@@ -1918,6 +1958,32 @@ def _run_pipeline_impl(data_dir: Path | None = None,
             # 续期发布心跳: 计算阶段可能长时间不写分区, 不续期会被别的进程
             # 判为心跳超时并接管, 导致两个写入方同时改 enriched。
             publication.heartbeat()
+
+        # 局部模式: symbols 的窄表 spill 已齐 → 每个受影响日期一次流式读 + 一次
+        # 读改写。剔除集合用完整 symbols (含停牌消失旧行的清理口径, 与原每批
+        # 剔除本批语义一致); 无变化分区跳过写盘。
+        if symbols and local_spill_files:
+            local_scan = pl.scan_parquet(local_spill_files)
+            sym_list = list(set(symbols))
+            local_dates = sorted(
+                local_scan.select("date").unique().collect(engine="streaming")["date"].to_list()
+            )
+            for dt in local_dates:
+                ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
+                out = base / f"date={ds}" / "part.parquet"
+                out.parent.mkdir(parents=True, exist_ok=True)
+                incoming = local_scan.filter(pl.col("date") == dt).collect(engine="streaming")
+                if out.exists():
+                    existing = pl.read_parquet(out)
+                    keep = existing.filter(~pl.col("symbol").is_in(sym_list))
+                    candidate = pl.concat([keep, incoming], how="diagonal_relaxed").sort(["symbol"])
+                    if candidate.equals(existing):
+                        continue
+                    date_df_storage = candidate
+                else:
+                    date_df_storage = incoming.sort(["symbol"])
+                publication.write_parquet(date_df_storage, out)
+                written += date_df_storage.height
 
         # 全量模式: 日期覆盖校验 → 按日期分块流式合并 → 逐分区原子替换
         if not symbols and staging_files:
@@ -1978,6 +2044,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
             logger.info("全量暂存合并完成: %d 个日期分区", len(unique_dates))
     finally:
         # 无论成功/失败/取消都清掉本次暂存 (历史残留由 _sweep_stale_staging 兜底)
+        shutil.rmtree(spill_dir, ignore_errors=True)
         if staging_dir is not None:
             shutil.rmtree(staging_dir, ignore_errors=True)
 

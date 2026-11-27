@@ -2445,20 +2445,29 @@ class KlineRepository:
             raise ValueError("修补目标位于数据目录以外")
 
     def replace_enriched_rows(
-        self, asset_type: str, frame: pl.DataFrame, *, start: date,
+        self, asset_type: str, frame: pl.DataFrame | pl.LazyFrame, *, start: date,
         symbols: list[str], publication: EnrichedPublication,
     ) -> int:
         """发布受影响股票从 start 起的基础指标, 保留同分区其他股票。
 
         同时处理停牌过滤后消失的旧行, 避免仅 upsert 留下旧的错误状态。
         调用方负责一次逻辑重算的 publication.commit()。
+
+        frame 为 LazyFrame 时按日期逐个流式收集 (排序 spill 的按日期谓词可裁剪
+        行组), 全量修补等大范围重算不必把窄表整体载入内存; 每个日期处理前续期
+        发布心跳 (长合并阶段不写盘也不会被判心跳超时)。
         """
         base = self.store.data_dir / enriched_dirname(asset_type)
         dates = {date.fromisoformat(p.name[5:]) for p in base.glob("date=*") if p.is_dir()}
-        if not frame.is_empty():
+        if isinstance(frame, pl.LazyFrame):
+            dates.update(
+                frame.select("date").unique().collect(engine="streaming")["date"].to_list()
+            )
+        elif not frame.is_empty():
             dates.update(frame["date"].to_list())
         written = 0
         for day in sorted(d for d in dates if d >= start):
+            publication.heartbeat()
             part = base / f"date={day}"
             self._validate_repair_path(part)
             paths = sorted(part.glob("*.parquet"))
@@ -2468,7 +2477,12 @@ class KlineRepository:
             existing = (pl.concat([pl.read_parquet(p) for p in paths], how="diagonal_relaxed")
                         if paths else pl.DataFrame())
             keep = existing.filter(~pl.col("symbol").is_in(symbols)) if not existing.is_empty() else existing
-            incoming = frame.filter(pl.col("date") == day) if not frame.is_empty() else frame
+            if isinstance(frame, pl.LazyFrame):
+                incoming = frame.filter(pl.col("date") == day).collect(engine="streaming")
+            elif not frame.is_empty():
+                incoming = frame.filter(pl.col("date") == day)
+            else:
+                incoming = frame
             merged = pl.concat([keep, incoming], how="diagonal_relaxed").sort(["symbol", "date"])
             if merged.equals(existing) and len(paths) <= 1:
                 continue
