@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import uuid
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
@@ -19,6 +20,9 @@ from app.strategy import paper
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/paper", tags=["paper"])
+
+# _last_close 优先读取的最新分区数: 覆盖正常停牌窗口; 更长的停牌回退全树扫描
+_LAST_CLOSE_RECENT_PARTITIONS = 10
 
 
 def _data_dir(request: Request) -> Path:
@@ -110,7 +114,12 @@ def _resolve_asset_type(request: Request, symbol: str) -> str:
 
 
 def _last_close(data_dir: Path, symbol: str, asset_type: str) -> float | None:
-    """最近收盘价 (amount 折算参考价)。读最新分区日 raw close。"""
+    """最近收盘价 (amount 折算参考价)。读最新分区日 raw close。
+
+    kline_daily 按 date= 分区、每分区含全市场单日行。下单热路径上全树扫描只为
+    取一只票的最后一根 close, 成本随历史分区数线性增长; 优先只读最新若干分区,
+    长期停牌 (窗口内无该标的) 时回退全树扫描, 语义不变。
+    """
     base = paper._daily_path(data_dir, asset_type)
     if not base.exists():
         return None
@@ -118,18 +127,33 @@ def _last_close(data_dir: Path, symbol: str, asset_type: str) -> float | None:
         import polars as pl
 
         from app.parquet import scan_parquet_compat
-        df = (
-            scan_parquet_compat((base / "**" / "*.parquet").as_posix())
-            .filter(pl.col("symbol") == symbol)
-            .sort("date")
-            .select(pl.col("close").last())
-            .collect()
+
+        def _collect(source: Any) -> float | None:
+            df = (
+                scan_parquet_compat(source)
+                .filter(pl.col("symbol") == symbol)
+                .sort("date")
+                .select(pl.col("close").last())
+                .collect()
+            )
+            if df.is_empty() or df["close"][0] is None:
+                return None
+            return float(df["close"][0])
+
+        partitions = sorted(
+            (p for p in base.glob("date=*/part.parquet") if p.is_file()),
+            key=lambda p: p.parent.name,
+            reverse=True,
         )
+        if partitions:
+            recent = [p.as_posix() for p in partitions[:_LAST_CLOSE_RECENT_PARTITIONS]]
+            price = _collect(recent if len(recent) > 1 else recent[0])
+            if price is not None:
+                return price
+            # 近期分区无该标的 (长期停牌): 回退全树扫描取历史最后一根
+        return _collect((base / "**" / "*.parquet").as_posix())
     except Exception:  # noqa: BLE001 - optional valuation data is a soft dependency
         return None
-    if df.is_empty() or df["close"][0] is None:
-        return None
-    return float(df["close"][0])
 
 
 @router.get("/accounts")
