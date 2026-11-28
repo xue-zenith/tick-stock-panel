@@ -3,7 +3,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'framer-motion'
 import { ScanSearch, Clock, TrendingUp, Star, Filter, Layers, Network, Sparkles, RefreshCw, Settings2, Store, RotateCcw, X, SlidersHorizontal } from 'lucide-react'
 import { api, genRuleId, type ScreenerStrategy, type ScreenerResult } from '@/lib/api'
-import { useMinuteBatchQuery } from '@/lib/useMinuteBatchQuery'
+import { fetchMinuteBatchIncremental, MINUTE_SEED_MAX } from '@/lib/minuteBatchIncremental'
 import { fetchDailyBatchChunked } from '@/lib/klineBatchChunked'
 import { DEFAULT_STRATEGY_NOTIFY_EVENTS } from '@/lib/strategyMonitorEvents'
 import { toast } from '@/components/Toast'
@@ -32,6 +32,7 @@ import { StrategyStoreDialog } from '@/components/screener/StrategyStoreDialog'
 import { CompositeStrategyDialog } from '@/components/screener/CompositeStrategyDialog'
 import { ListColumnCustomizer } from '@/components/ListColumnCustomizer'
 import { useTableSort } from '@/components/stock-table/useTableSort'
+import { VIRTUAL_LIST_THRESHOLD } from '@/components/virtual-list/useParentScroll'
 import { resolveCandleConfig } from '@/lib/list-columns'
 import { useAuctionConfig, useAuctionSeries } from '@/lib/intraday-auction'
 import {
@@ -644,11 +645,15 @@ export function Screener() {
   const hasMinuteBatch = !!caps.data?.capabilities?.['kline.minute.batch']
   const intradayVisible = !!intradayColumn && hasMinuteBatch && intradayChartVisible
 
-  // 分时数据加载策略 (与自选页一致, 简洁优先):
-  //  - 全量加载当前列表 symbol, 但按数据源 batch 上限截断,
-  //    超出时只取前 batch 只并提示用户, 避免一次性发太多请求打爆 rpm 配额
+  // 分时数据加载策略 (与自选页同一套视口感知机制, 见 Watchlist minuteRequestSymbolsRef):
+  //  - 请求集合 = 表格视口内 symbol (可见 + overscan 缓冲), 由 StockDataTable 的
+  //    onVisibleRowsChange 经 ScreenerTable 上报; 千级结果不再每轮整表轮询
+  //    (曾按 300/块拆出 7+ 个请求), 缓存按 symbol upsert、视口外按 LRU 淘汰
+  //    (lib/minuteBatchIncremental.ts)
+  //  - 视口未就绪: 非虚拟化小列表全量, 超虚拟化阈值的大列表先拉头部播种
+  //  - fullMinuteHealthy 只影响截断提示与 prefer_local, 不参与请求集合裁剪
   //  - 刷新: minute_intraday_refresh 偏好开启时按用户设定间隔轮询; 否则仅首次加载,
-  //    用户可点表头刷新按钮手动更新
+  //    用户可点表头刷新按钮手动刷新当前请求集合
   const minuteBatchCap = caps.data?.capabilities?.['kline.minute.batch']?.batch ?? 100
   const realtimeRunning = quoteStatus.data?.running ?? false
   const intradayRefreshEnabled = prefs?.minute_intraday_refresh ?? false
@@ -658,26 +663,73 @@ export function Screener() {
     () => displayRows.map((r: any) => r.symbol),
     [displayRows],
   )
-  // 拉模型 (走批量接口) 才截断到 batch 上限; 全量分钟健康时读本地分区无上限
+  // 截断提示 (仅 UI 提醒, 不再裁剪请求集合): 拉模型下结果数超数据源批量上限时提示
   const intradayTruncated = intradayVisible && !fullMinuteHealthy && allIntradaySymbols.length > minuteBatchCap
-  const intradaySymbols = useMemo(
-    () => intradayTruncated ? allIntradaySymbols.slice(0, minuteBatchCap) : allIntradaySymbols,
-    [allIntradaySymbols, intradayTruncated, minuteBatchCap],
-  )
   const intradayRequestSymbols = useMemo(
-    () => [...new Set(intradaySymbols)].sort(),
-    [intradaySymbols],
+    () => [...new Set(allIntradaySymbols)].sort(),
+    [allIntradaySymbols],
   )
 
-  const minuteBatch = useMinuteBatchQuery(intradayRequestSymbols, {
-    // 共享增量缓存; 切换列表时立即补拉当前标的, 不依赖轮询是否开启。
-    enabled: intradayVisible && documentVisible,
-    preferLocal: fullMinuteHealthy,
+  // 视口感知: 虚拟器渲染中的 symbol 集合, 由 ScreenerTable 的 onVisibleRowsChange
+  // 上报; null = 未就绪/非虚拟化视图 → queryFn 回退全列表 (大列表播种)。
+  const minuteRequestSymbolsRef = useRef<string[] | null>(null)
+  const [tableVisibleKey, setTableVisibleKey] = useState('')
+  const handleTableVisibleRows = useCallback((rows: any[] | null) => {
+    if (!rows) {
+      minuteRequestSymbolsRef.current = null
+      setTableVisibleKey('')
+      return
+    }
+    const syms = rows.map((r: any) => r?.symbol).filter((s: unknown) => typeof s === 'string')
+    minuteRequestSymbolsRef.current = syms
+    setTableVisibleKey(syms.join(','))   // 相同 key 的 setState 不触发重渲染
+  }, [])
+
+  const minuteBatch = useQuery({
+    queryKey: QK.minuteBatch(),
+    // 增量轮询: 读缓存以最后一根为 since 只拉新增, 按 (symbol, datetime) upsert
+    // 合并为完整序列 (lib/minuteBatchIncremental.ts)。请求集合 = 视口内 symbol,
+    // 视口外的旧序列保留在缓存里 (滚动回来零请求); 视口未就绪时: 非虚拟化小列表
+    // 全量, 超阈值大列表只拉头部播种 (视口上报后下方 effect 防抖补拉)
+    queryFn: () => {
+      let reqSymbols = minuteRequestSymbolsRef.current ?? intradayRequestSymbols
+      // 播种只针对会虚拟化的大列表: ≤ 阈值的列表永远不会上报视口, 若也播种,
+      // 第 MINUTE_SEED_MAX 行之后的分时会永久空白
+      if (minuteRequestSymbolsRef.current == null
+        && displayRows.length > VIRTUAL_LIST_THRESHOLD
+        && reqSymbols.length > MINUTE_SEED_MAX) {
+        reqSymbols = reqSymbols.slice(0, MINUTE_SEED_MAX)
+      }
+      return fetchMinuteBatchIncremental(qc, reqSymbols, fullMinuteHealthy)
+    },
+    enabled: intradayVisible && documentVisible && intradayRequestSymbols.length > 0,
+    staleTime: 10_000,
+    placeholderData: (prev: any) => prev,
     // 仅当开启分时刷新偏好 且 盘中实时行情运行时 才轮询 (省 rpm)
     refetchInterval: (intradayRefreshEnabled && realtimeRunning)
       ? pollingInterval(intradayRefreshInterval * 1000, false, documentVisible) : false,
   })
   const minuteData = intradayVisible ? (minuteBatch.data?.data ?? {}) : {}
+
+  // 视口/结果集变化 → 防抖 300ms 补拉一次, 新滚入的 symbol 即时就绪 (不依赖轮询
+  // 是否开启, 切换策略/筛选同样即时生效)。期望 key 与 queryFn 取集合逻辑同源:
+  // 视口已上报用视口 key, 未就绪用全列表 key — 纯字符串比较, 轮询产生的同集合
+  // 新引用不会触发补拉。
+  const lastVisibleKeyRef = useRef<string | null>(null)
+  useEffect(() => {
+    const desiredKey = tableVisibleKey || intradayRequestSymbols.join(',')
+    if (!desiredKey) return
+    if (lastVisibleKeyRef.current === desiredKey) return
+    const prevKey = lastVisibleKeyRef.current
+    lastVisibleKeyRef.current = desiredKey
+    // 首次: 非虚拟化列表首轮 queryFn 已按全量发出, 不额外触发; 大列表首轮只有
+    // 头部播种, 视口可能落在别处 → 也补拉一次
+    if (prevKey === null && displayRows.length <= VIRTUAL_LIST_THRESHOLD) return
+    const t = setTimeout(() => {
+      qc.invalidateQueries({ queryKey: QK.minuteBatch() })
+    }, 300)
+    return () => clearTimeout(t)
+  }, [tableVisibleKey, intradayRequestSymbols, displayRows, qc])
 
   // 扩展列迷你图按本列显示周期读取, 未指定时跟随数据表默认。
   const extChartColumns = useMemo(
@@ -1317,6 +1369,7 @@ export function Screener() {
                     onSortToggle={toggle}
                     extSeriesData={extSeriesData}
                     auctionData={auctionData}
+                    onVisibleRowsChange={handleTableVisibleRows}
                   />
                 </>
               )}

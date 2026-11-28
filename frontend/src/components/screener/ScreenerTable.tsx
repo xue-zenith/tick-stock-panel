@@ -74,6 +74,12 @@ interface ScreenerTableProps {
   extSeriesData?: Record<string, Record<string, [string, number][]>>
   /** 分时列集合竞价叠加数据: symbol → 竞价价格/匹配量/未匹配量点列 */
   auctionData?: Record<string, MiniIntradayAuctionSeries>
+  /**
+   * 虚拟化视口行变化上报 (透传 StockDataTable, 可见 + overscan 缓冲), 供页面把
+   * 分时分钟批量请求收敛到视口集合。非虚拟化视图 (行数 ≤ 阈值) 上报 null。
+   * 回调请保持引用稳定 (useCallback), rows 引用每次渲染都可能变化。
+   */
+  onVisibleRowsChange?: (rows: any[] | null) => void
 }
 
 /** 渲染标签数组（含 maxTags 折叠/展开、横竖排列）。策略列与 ext 列共用。
@@ -180,6 +186,7 @@ export function ScreenerTable({
   intradayYMode = 'adaptive', onToggleIntradayYMode, assetType = 'stock',
   strategyTagsExpanded = false, onToggleStrategyTags,
   sort, onSortToggle, activeSymbol, extSeriesData = {}, auctionData = {},
+  onVisibleRowsChange,
 }: ScreenerTableProps) {
   const [expandedCells, setExpandedCells] = useState<Set<string>>(new Set())
   const [dimensionTarget, setDimensionTarget] = useState<DimensionMembersTarget | null>(null)
@@ -440,6 +447,7 @@ export function ScreenerTable({
         onSortToggle={onSortToggle}
         minWidth={Math.max(900, columns.filter(c => c.visible).length * 110)}
         rowKey={(r: any) => `${r.symbol}${r._expired ? '-expired' : ''}`}
+        onVisibleRowsChange={onVisibleRowsChange}
         rowClassName={(r: any) => cn(
           r._expired
             ? 'border-border/50 opacity-40'
