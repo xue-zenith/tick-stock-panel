@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -155,8 +156,9 @@ async def analyze_financials_stream(
     - 出错时 yield {"type":"error","message":"..."}
     - 结束 yield {"type":"done"}
     """
-    # 1. 加载数据
-    fins = _load_stock_financials(data_dir, symbol)
+    # 1. 加载数据。财务全表读 (4-5 个 parquet) + 过滤在工作线程执行,
+    # 首帧前不阻塞事件循环 (与 stock_analyzer 同口径)。
+    fins = await asyncio.to_thread(_load_stock_financials, data_dir, symbol)
     total_rows = sum(len(v) for v in fins.values())
     if total_rows == 0:
         yield json.dumps({"type": "error", "message": f"标的 {symbol} 暂无任何财务数据,请先同步财务表"}, ensure_ascii=False)

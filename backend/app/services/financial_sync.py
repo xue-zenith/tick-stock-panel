@@ -295,16 +295,32 @@ def _refresh_financials_views(data_dir: Path) -> None:
         logger.debug("financial parquet ready: %s (%d rows)", name, out.stat().st_size)
 
 
+# 表级 mtime memo: 财务表仅在手动/每周同步时重写 (mtime 变化自动失效),
+# 命中率 ≈100%; 5 个 UI 端点 + 两个 analyzer + 工具调用共享同一份帧。
+# polars DataFrame 只读操作 (filter/select) 不突变, 共享安全。
+_FINANCIAL_DF_MEMO: dict[str, tuple[int, int, pl.DataFrame]] = {}
+
+
 def get_financial_df(data_dir: Path, table: str) -> pl.DataFrame:
-    """读取本地财务 Parquet。"""
+    """读取本地财务 Parquet (按 (路径, mtime, size) 进程内 memo, 免每次全表读盘)。"""
     path = data_dir / "financials" / table / "part.parquet"
     if not path.exists():
         return pl.DataFrame()
     try:
-        return pl.read_parquet(path)
+        stat = path.stat()
+    except OSError as e:
+        logger.warning("读取 financials/%s 失败: %s", table, e)
+        return pl.DataFrame()
+    cached = _FINANCIAL_DF_MEMO.get(table)
+    if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+        return cached[2]
+    try:
+        df = pl.read_parquet(path)
     except Exception as e:  # noqa: BLE001
         logger.warning("读取 financials/%s 失败: %s", table, e)
         return pl.DataFrame()
+    _FINANCIAL_DF_MEMO[table] = (stat.st_mtime_ns, stat.st_size, df)
+    return df
 
 
 # ================================================================

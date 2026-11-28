@@ -150,8 +150,9 @@ class SectorMonitorService:
         ):
             return
         signature = self._data_signature()
-        self._signature_checked_at = now
         if signature == self._catalog_signature:
+            # 未变化即盖章 (签名扫描是 TTL 限频的成本主体)
+            self._signature_checked_at = now
             return
         catalog = {kind: [] for kind in SECTOR_KINDS}
         targets_by_key: dict[str, dict] = {}
@@ -228,6 +229,9 @@ class SectorMonitorService:
             if self._catalog_signature == signature:
                 return  # 另一线程已用同一签名完成重建
             self._catalog_signature = signature
+            # 重建成功才盖章: 重建抛异常时本次调用不消费 TTL 窗口,
+            # 下次调用立即重试 (与限频前的重试行为一致)
+            self._signature_checked_at = now
             self._view = (catalog, targets_by_key, members_by_key)
             self._history.clear()
 
