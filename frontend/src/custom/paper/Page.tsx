@@ -1592,6 +1592,11 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
     ? rows.reduce((s, r) => s + (r.pnl_pct ?? 0), 0) / rows.length
     : null
   const totalAssets = rows.reduce((s, r) => s + (r.total ?? 0), 0)
+  // 累计收益的具体金额 (定版 total_pnl, 与上方 avgPct 同口径): 户均 = 平均每账户盈亏额,
+  // 合计 = 全部账户总盈亏 (= 合计虚拟资产 − 合计初始本金)
+  const totalPnl = rows.reduce((s, r) => s + (r.total_pnl ?? 0), 0)
+  const avgPnl = rows.length > 0 ? totalPnl / rows.length : null
+  const signedMoney = (v: number) => `${v >= 0 ? '+' : ''}${fmtMoney(v, 0)} 元`
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -1674,6 +1679,7 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
               <StatCard
                 label="平均累计收益"
                 value={avgPct == null ? '—' : fmtPct(avgPct / 100)}
+                sub={avgPnl == null ? undefined : `户均 ${signedMoney(avgPnl)} · 合计 ${signedMoney(totalPnl)}`}
                 valueClass={priceColorClass((avgPct ?? 0) / 100)}
                 icon={TrendingUp}
                 iconCls={priceColorClass((avgPct ?? 0) / 100)}
