@@ -259,7 +259,8 @@ def on_rule_events(data_dir: Path, events: list[dict], account_id: str = paper.D
     rules = load_auto_rules(data_dir, account_id, enabled_only=True)
     if not rules:
         return created
-    with paper.PAPER_LOCK:
+    # 与 create_order 同一把账户锁 (RLock 重入): 自动跟单链路与手动/API 下单互斥
+    with paper.account_lock(data_dir, account_id):
         # 同一批事件内复用快照, 由 create_order 后的持仓变化反映 (循环内重取)
         for ev in events:
             symbol = (ev.get("symbol") or "").strip()
@@ -604,7 +605,7 @@ def on_quote_snapshot(data_dir: Path, rows: list[dict], account_id: str = paper.
     if account is None:
         return []
     created: list[dict] = []
-    with paper.PAPER_LOCK:
+    with paper.account_lock(data_dir, account_id):
         for rule in rules:
             state = _load_hrae_state(data_dir, account_id, rule["id"])
             cfg = rule.get("exit_config") or {}
@@ -663,6 +664,18 @@ def on_quote_snapshot(data_dir: Path, rows: list[dict], account_id: str = paper.
                         created.append(order)
             _save_hrae_state(data_dir, account_id, rule["id"], state)
     return created
+
+
+def has_enabled_wind_rules(data_dir: Path, account_id: str = paper.DEFAULT_ACCOUNT_ID) -> bool:
+    """账户是否有启用的 HRAE(wind) 规则 —— 供 API 层在物化全市场行情前早退。
+
+    前端对 /api/paper/risk 常驻轮询; 无 wind 规则的账户不该为它每轮付一次
+    全市场 enriched to_dicts (数千行 × 数十列, 数十 ms + 数百 MB 瞬时分配)。
+    """
+    return any(
+        r.get("match_kind") == "wind"
+        for r in load_auto_rules(data_dir, account_id, enabled_only=True)
+    )
 
 
 def get_hrae_risk_snapshot(

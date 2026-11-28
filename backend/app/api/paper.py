@@ -401,11 +401,12 @@ def freeze(request: Request, frozen: bool = True, account: str = Query(paper.DEF
     """冻结/解冻账户: 冻结后拒绝新订单, 持仓只读。"""
     data_dir = _data_dir(request)
     acc_id = _acc(request, account)
-    acc = paper.get_account(data_dir, acc_id)
-    if acc is None:
-        raise HTTPException(status_code=400, detail="尚未创建模拟账户")
-    acc["status"] = "frozen" if frozen else "active"
-    paper.save_account(data_dir, acc, acc_id)
+    # 必须走域层带账户锁的 RMW: 此前裸 get→改→save 与成交的现金回写竞态,
+    # 后写者覆盖前者 (冻结状态或现金更新可能丢失)
+    try:
+        acc = paper.set_account_status(data_dir, acc_id, "frozen" if frozen else "active")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     return {"account": acc}
 
 
@@ -479,12 +480,16 @@ def risk_snapshot(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_I
     qs = getattr(request.app.state, "quote_service", None)
     if qs is None:
         return {"available": False, "reason": "实时行情服务不可用"}
+    acc_id = _acc(request, account)
+    # 无 wind 规则先早退: 免掉每轮询一次的全市场 enriched to_dicts 物化
+    if not paper_auto.has_enabled_wind_rules(_data_dir(request), acc_id):
+        return {"available": False, "reason": "未配置风向退出(HRAE)规则"}
     try:
         enriched, day = _paper_enriched_today(request)
         if not _paper_risk_data_ready(enriched, day):
             return {"available": False, "reason": "当日标准化行情尚未就绪", "data_date": str(day) if day else None}
         snapshot = paper_auto.get_hrae_risk_snapshot(
-            _data_dir(request), enriched.to_dicts(), _acc(request, account),
+            _data_dir(request), enriched.to_dicts(), acc_id,
         )
         return {"available": snapshot is not None, "data_date": str(day), "snapshot": snapshot}
     except Exception as e:  # noqa: BLE001
@@ -500,12 +505,15 @@ def risk_proposal(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_I
     qs = getattr(request.app.state, "quote_service", None)
     if qs is None:
         return {"available": False, "reason": "实时行情服务不可用"}
+    acc_id = _acc(request, account)
+    if not paper_auto.has_enabled_wind_rules(_data_dir(request), acc_id):
+        return {"available": False, "reason": "未配置风向退出(HRAE)规则"}
     try:
         enriched, day = _paper_enriched_today(request)
         if not _paper_risk_data_ready(enriched, day):
             return {"available": False, "reason": "当日标准化行情尚未就绪", "data_date": str(day) if day else None}
         preview = paper_auto.get_hrae_risk_preview(
-            _data_dir(request), enriched.to_dicts(), _acc(request, account),
+            _data_dir(request), enriched.to_dicts(), acc_id,
         )
         return {"available": preview is not None, "data_date": str(day), "preview": preview}
     except Exception as e:  # noqa: BLE001 - preview endpoint fails closed

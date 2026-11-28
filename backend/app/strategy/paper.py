@@ -50,8 +50,27 @@ from app.services.fs_utils import atomic_write_text
 
 logger = logging.getLogger(__name__)
 
-# 单进程内全部写操作互斥 (API 下单 / 行情钩子撮合 / 盘后结算共用一把锁)
-PAPER_LOCK = threading.RLock()
+# ── 账户级写互斥 ─────────────────────────────────────────
+# 全部台账/订单/持仓数据都落在 accounts/{id}/ 之下, 账户间无共享不变量:
+# 互斥按 (data_dir, account_id) 粒度 —— 不同账户的盘中撮合/盘后结算互不阻塞,
+# 一个慢账户 (多日补结算、空洞回填) 不再饿死其他账户的行情 tick 撮合。
+# RLock 保持既有重入语义 (on_rule_events → create_order、settle → _fill_order
+# 等嵌套链)。键含 data_dir, 测试的临时目录与真实数据目录不串锁。
+_PAPER_ACCOUNT_LOCKS: dict[tuple[str, str], threading.RLock] = {}
+_PAPER_ACCOUNT_LOCKS_GUARD = threading.Lock()
+
+
+def account_lock(data_dir: Path, account_id: str | None = None) -> threading.RLock:
+    """返回该账户的进程内写锁 (域内全部写路径与外部执行器共用同一把)。"""
+    if account_id is None:
+        account_id = DEFAULT_ACCOUNT_ID
+    key = (str(data_dir), str(account_id))
+    with _PAPER_ACCOUNT_LOCKS_GUARD:
+        lock = _PAPER_ACCOUNT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PAPER_ACCOUNT_LOCKS[key] = lock
+        return lock
 
 # 费用默认值 — 与回测 engine.py 一致
 DEFAULT_COMMISSION_PCT = 0.00025   # 双边佣金 万2.5
@@ -187,7 +206,7 @@ def create_account(
 ) -> dict:
     """创建账户 (同 id 已存在则原样返回, 不覆盖 — 幂等)。"""
     validate_account_id(account_id)
-    with PAPER_LOCK:
+    with account_lock(data_dir, account_id):
         existing = get_account(data_dir, account_id)
         if existing is not None:
             return existing
@@ -275,7 +294,7 @@ def update_settings(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID, **fiel
 
     费用只影响之后的新成交 (与回测费用模型同口径), 已有台账不重算。
     """
-    with PAPER_LOCK:
+    with account_lock(data_dir, account_id):
         acc = get_account(data_dir, account_id)
         if acc is None:
             raise ValueError("尚未创建模拟账户")
@@ -297,6 +316,19 @@ def update_settings(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID, **fiel
         return acc
 
 
+def set_account_status(data_dir: Path, account_id: str, status: str) -> dict:
+    """冻结/解冻账户 (带账户锁的读改写 —— 与成交现金回写互斥, 防后写覆盖)。"""
+    if status not in ("active", "frozen"):
+        raise ValueError(f"非法账户状态: {status!r}")
+    with account_lock(data_dir, account_id):
+        acc = get_account(data_dir, account_id)
+        if acc is None:
+            raise ValueError("尚未创建模拟账户")
+        acc["status"] = status
+        save_account(data_dir, acc, account_id)
+        return acc
+
+
 def delete_account(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID, *, force: bool = False) -> tuple[dict | None, str | None]:
     """删除账户及其全部数据 (台账/持仓/净值/规则, 不可恢复)。
 
@@ -304,7 +336,7 @@ def delete_account(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID, *, forc
     才强删。目录删除限定在 accounts/{account_id} (id 校验只允许字母数字下划线
     短横线, 无路径穿越面)。返回 (统计, None) 或 (None, 拒绝原因)。
     """
-    with PAPER_LOCK:
+    with account_lock(data_dir, account_id):
         acc = get_account(data_dir, account_id)
         if acc is None:
             return None, "账户不存在"
@@ -456,7 +488,7 @@ def create_order(
     ETF 即时单自动转 next_open (盘中钩子只喂股票快照)。
     返回 (order, None) 或 (None, 错误信息)。
     """
-    with PAPER_LOCK:
+    with account_lock(data_dir, account_id):
         acc = get_account(data_dir, account_id)
         if acc is None:
             raise ValueError("尚未创建模拟账户")
@@ -539,7 +571,7 @@ def create_order(
 
 def cancel_order(data_dir: Path, order_id: str, account_id: str = DEFAULT_ACCOUNT_ID) -> tuple[dict | None, str | None]:
     """撤销 pending 订单; 已成交/已过期不可撤。"""
-    with PAPER_LOCK:
+    with account_lock(data_dir, account_id):
         order = get_order(data_dir, order_id, account_id)
         if order is None:
             return None, f"订单不存在: {order_id}"
@@ -677,7 +709,7 @@ def _available_of(pos: dict, today: str | None = None) -> int:
 
 def _append_fill(data_dir: Path, fill: dict, account_id: str = DEFAULT_ACCOUNT_ID) -> None:
     p = _fills_path(data_dir, account_id)
-    with PAPER_LOCK, p.open("a", encoding="utf-8") as f:
+    with account_lock(data_dir, account_id), p.open("a", encoding="utf-8") as f:
         f.write(json.dumps(fill, ensure_ascii=False) + "\n")
 
 
@@ -706,7 +738,7 @@ def _materialize(
 
 def rebuild_positions(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> dict[str, dict]:
     """修复兜底: 强制由台账重建物化持仓。"""
-    with PAPER_LOCK:
+    with account_lock(data_dir, account_id):
         positions, cash = replay_positions(data_dir, account_id=account_id)
         acc = get_account(data_dir, account_id)
         if acc is not None:
@@ -914,7 +946,7 @@ def evaluate_intraday(data_dir: Path, snapshot: dict[str, float], account_id: st
     事件由调用方广播 (SSE/语音/系统通知/留痕/Webhook), 域模块只产出不投递。
     """
     events: list[dict] = []
-    with PAPER_LOCK:
+    with account_lock(data_dir, account_id):
         today = cn_today().isoformat()
         orders_snapshot = load_orders(data_dir, account_id)
         pending_orders = sorted(
@@ -1040,8 +1072,33 @@ def _prev_close(data_dir: Path, symbol: str, asset_type: str, day: str) -> float
     return None
 
 
+# 基准指数收盘按日 memo: 历史分区一经定版不可变, 结算/空洞回填对同一日期
+# 反复调用 (每账户 × 每空洞日); 此前每次都 scan 整棵 kline_index_daily 树
+# (~276 个 date= 分区), 持账户锁秒级。仅缓存严格早于今天的日期 (当日分区
+# 仍可能被实时写入)。
+_INDEX_CLOSE_MEMO: dict[tuple[str, str], float | None] = {}
+
+
 def _index_close(data_dir: Path, day: str) -> float | None:
     """沪深300 当日 raw close (基准对比); 指数日K缺失返回 None。"""
+    today = cn_today().isoformat()
+    memo_key = (str(data_dir), day)
+    if day < today:
+        cached = _INDEX_CLOSE_MEMO.get(memo_key, _MISS)
+        if cached is not _MISS:
+            return cached
+    result = _index_close_uncached(data_dir, day)
+    if day < today and len(_INDEX_CLOSE_MEMO) > 4096:
+        _INDEX_CLOSE_MEMO.clear()
+    if day < today:
+        _INDEX_CLOSE_MEMO[memo_key] = result
+    return result
+
+
+_MISS = object()
+
+
+def _index_close_uncached(data_dir: Path, day: str) -> float | None:
     base = data_dir / "kline_index_daily"
     base / f"date={day}"
     try:
@@ -1059,12 +1116,33 @@ def _index_close(data_dir: Path, day: str) -> float | None:
     return float(df["close"][0])
 
 
+# 除权因子按 (文件签名, symbol, day) memo: 结算一次会对每个持仓标的各查一次,
+# 此前每次都 scan 整个 adj_factor/all.parquet。因子文件仅在同步时重写
+# (mtime 变化自动失效); None 也缓存 (绝大多数标的绝大多数日期无事件)。
+_FACTOR_ON_MEMO: dict[tuple[str, int, int, str, str], float | None] = {}
+
+
 def _factor_on(data_dir: Path, symbol: str, asset_type: str, day: str) -> float | None:
     """symbol 在 day 的除权因子 (无因子文件/无当日事件返回 None)。"""
     sub = "adj_factor_etf" if asset_type == "etf" else "adj_factor"
     p = data_dir / sub / "all.parquet"
     if not p.exists():
         return None
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+    memo_key = (str(p), st.st_mtime_ns, symbol, day)
+    if memo_key in _FACTOR_ON_MEMO:
+        return _FACTOR_ON_MEMO[memo_key]
+    result = _factor_on_uncached(p, symbol, day)
+    if len(_FACTOR_ON_MEMO) > 8192:
+        _FACTOR_ON_MEMO.clear()
+    _FACTOR_ON_MEMO[memo_key] = result
+    return result
+
+
+def _factor_on_uncached(p: Path, symbol: str, day: str) -> float | None:
     try:
         df = (
             pl.scan_parquet(p.as_posix())
@@ -1129,7 +1207,7 @@ def settle_day(
     缺省 None 时不跑风控 (向后兼容)。
     """
     summary = {"filled": 0, "expired": 0, "corp_actions": 0, "nav": None, "account": account_id}
-    with PAPER_LOCK:
+    with account_lock(data_dir, account_id):
         acc = get_account(data_dir, account_id)
         if acc is None:
             return summary
@@ -1560,8 +1638,10 @@ def fill_nav_holes(
         return summary
     close_cache: dict[str, dict[str, float]] = {}
     bench_cache: dict[str, float | None] = {}
-    with PAPER_LOCK:
-        for account_id in list_account_ids(data_dir):
+    # 锁粒度 = 单账户: 重 IO (_is_settleable_day 分区探测 / 全 nav 文件重写)
+    # 只阻塞该账户的撮合, 不再横跨全部账户 (原全局锁持有时长可达秒~十秒级)
+    for account_id in list_account_ids(data_dir):
+        with account_lock(data_dir, account_id):
             nav_days = {str(n.get("date", "")) for n in load_nav(data_dir, account_id)}
             if not nav_days:
                 continue

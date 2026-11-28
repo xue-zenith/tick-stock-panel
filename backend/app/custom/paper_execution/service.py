@@ -27,7 +27,7 @@ class ExecutionService:
         self.engine = engine
         self.screener = screener
         self.quotes = quotes
-        # 与 worker/API 串行；重计算不持 PAPER_LOCK，只有检查与下单持核心锁。
+        # 与 worker/API 串行；重计算不持账户锁，只有检查与下单持核心锁。
         self.lock = threading.RLock()
         self.stopping = threading.Event()
 
@@ -125,7 +125,7 @@ class ExecutionService:
             if revision != preview["revision"]:
                 raise ValueError("策略或依赖在预览后发生变化，请重新预览")
             now = (now or cn_now()).astimezone(CN_TZ)
-            with paper.PAPER_LOCK:
+            with paper.account_lock(self.data_dir, account):
                 old = self._load(account)
                 acc = paper.get_account(self.data_dir, account)
                 if not acc or acc.get("status") != "active":
@@ -231,10 +231,10 @@ class ExecutionService:
     def _tick_account(self, state: dict, now: datetime, results: dict) -> None:
         try:
             check_revision(self.data_dir, self.engine, state["snapshot"])
-            with paper.PAPER_LOCK:
+            with paper.account_lock(self.data_dir, state["account"]):
                 self._check_account(state)
             if now.weekday() < 5 and now.time() < time(9, 25) and state["exits"]:
-                with paper.PAPER_LOCK:
+                with paper.account_lock(self.data_dir, state["account"]):
                     _, positions, orders = self._check_account(state)
                     self._sell_intents(
                         state,
@@ -385,14 +385,14 @@ class ExecutionService:
         entries = {r["symbol"] for r in result.entry_signal_hits}
         exits = {r["symbol"] for r in result.exit_signal_hits}
         # 不使用池进出事件；无显式买点的策略由引擎给出候选入场命中。
-        with paper.PAPER_LOCK:
+        with paper.account_lock(self.data_dir, state["account"]):
             positions_before = paper.load_positions(self.data_dir, state["account"])
         hold_days = (
             self._holding_days(positions_before, day)
             if snapshot["overrides"]["max_hold_days"]
             else {}
         )
-        with paper.PAPER_LOCK:
+        with paper.account_lock(self.data_dir, state["account"]):
             acc, positions, orders = self._check_account(state)
             for symbol, pos in positions.items():
                 if pos["qty"] <= 0:
@@ -593,7 +593,7 @@ class ExecutionService:
             for r in frame.select("symbol", "raw_close", "quote_ts").to_dicts()
             if isinstance(r["quote_ts"], (int, float)) and 0 <= stamp - r["quote_ts"] <= 90_000
         }
-        with paper.PAPER_LOCK:
+        with paper.account_lock(self.data_dir, state["account"]):
             _, positions, orders = self._check_account(state)
             state["risk_message"] = (
                 "实时风控运行中"
