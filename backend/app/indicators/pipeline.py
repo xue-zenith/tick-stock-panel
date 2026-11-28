@@ -1566,6 +1566,17 @@ def recompute_daily_symbols(
                                      claim_wait_s=_PUBLICATION_CLAIM_WAIT_S, purpose="daily_repair")
     written = 0
     total = (len(selected) + batch_size - 1) // batch_size
+    # 磁盘余量预检 (与 _run_pipeline_impl 同口径): spill ≈ repair files 一份排序副本
+    repair_bytes = sum(p.stat().st_size for p in files if p.is_file())
+    try:
+        free_bytes = shutil.disk_usage(root).free
+    except OSError:
+        free_bytes = None
+    if free_bytes is not None and free_bytes < repair_bytes * 2:
+        raise RuntimeError(
+            f"磁盘剩余空间不足: 需 ≥2× 原始日K体量 (~{repair_bytes * 2 / 1e9:.1f}GB) 做排序暂存, "
+            f"当前仅剩 {free_bytes / 1e9:.1f}GB。请清理数据目录所在盘后重试"
+        )
     # 原始日K单遍流式排序落盘: 每批不再全量重扫 repair files (IO 放大 = 批次 ×
     # 全量); 排序文件带 symbol 行组统计, 各批按连续区间谓词裁剪读取
     spill_dir = root / _STAGING_ROOT / uuid.uuid4().hex
@@ -1875,15 +1886,30 @@ def _run_pipeline_impl(data_dir: Path | None = None,
     staging_files: list[str] = []
     # 局部模式 (symbols 非空) 的窄表 spill: 批间只算不写, 循环后按日期流式合并
     local_spill_files: list[str] = []
+    spill_dir: Path | None = None
     _sweep_stale_staging(d)
-    # 原始日K排序 spill 目录 (#208 同根): 排序后单文件供各批按 symbol 区间裁剪读取
-    spill_dir = d / _STAGING_ROOT / uuid.uuid4().hex
-    spill_dir.mkdir(parents=True, exist_ok=True)
-    if not symbols:
-        staging_dir = d / _STAGING_ROOT / uuid.uuid4().hex
-        staging_dir.mkdir(parents=True, exist_ok=True)
+    # 磁盘余量预检: spill ≈ 原始日K一份排序副本 (全量模式另有 enriched 暂存),
+    # 峰值 ≈ 2× 日K体量。低剩余空间时先失败并给出可操作原因, 而不是把盘填满、
+    # 先打断实时行情 flush/DuckDB 等无关写入方。
+    daily_bytes = sum(p.stat().st_size for p in daily_dir.rglob("*.parquet") if p.is_file())
+    try:
+        free_bytes = shutil.disk_usage(d).free
+    except OSError:
+        free_bytes = None
+    if free_bytes is not None and free_bytes < daily_bytes * 2:
+        raise RuntimeError(
+            f"磁盘剩余空间不足: 需 ≥2× 日K体量 (~{daily_bytes * 2 / 1e9:.1f}GB) 做排序暂存, "
+            f"当前仅剩 {free_bytes / 1e9:.1f}GB。请清理数据目录所在盘后重试"
+        )
 
     try:
+        # 原始日K排序 spill 目录 (#208 同根): 排序后单文件供各批按 symbol 区间
+        # 裁剪读取。目录创建放进 try —— 半创建状态由 finally 清理。
+        spill_dir = d / _STAGING_ROOT / uuid.uuid4().hex
+        spill_dir.mkdir(parents=True, exist_ok=True)
+        if not symbols:
+            staging_dir = d / _STAGING_ROOT / uuid.uuid4().hex
+            staging_dir.mkdir(parents=True, exist_ok=True)
         # ── 单遍流式排序落盘 (外排 sink, 内存有界) ──
         # 原实现每批从全部 date= 分区重扫 (symbol 谓词无法对按日期分区的文件做
         # 文件裁剪), IO 放大 = 批次数 × 全数据量 (小内存自适应批次下可达 44×)。
