@@ -10,6 +10,7 @@ GET /api/events 在访问中间件白名单内 (票据即凭证, 不走密码会
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import queue
 import time
 
@@ -67,7 +68,19 @@ async def event_stream(ticket: str = ""):
     if scopes is None:
         return JSONResponse(status_code=401, content={"detail": "票据无效、已使用或过期"})
 
-    q = bus.subscribe()
+    # 事件驱动消费 (零常驻线程): bus 投递后经 call_soon_threadsafe 唤醒本连接的
+    # asyncio.Event —— 事件毫秒级送达, 空闲连接既不忙轮询、也不像 to_thread(q.get)
+    # 方案那样每个空闲连接常驻占用线程池工作线程 (该池与全部同步端点共享)。
+    # 客户端断开时本 async 任务被取消, 订阅在 finally 注销。
+    loop = asyncio.get_running_loop()
+    wake = asyncio.Event()
+
+    def _notify() -> None:
+        # 发布线程调用; loop 已关闭 (连接刚断开) 时安全吞掉
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(wake.set)
+
+    q = bus.subscribe(notify=_notify)
 
     async def gen():
         allowed = ("*", *scopes)
@@ -75,19 +88,19 @@ async def event_stream(ticket: str = ""):
             yield sse_format({"type": "hello", "scope": "*", "data": {"scopes": scopes}, "ts": time.time()})
             last_send = time.monotonic()
             while True:
-                try:
-                    # 阻塞等待替代 0.5s 忙轮询: 事件到达即刻唤醒 (送达延迟从
-                    # 最高 0.5s 降到毫秒级), 空闲连接不再每 0.5s 空转一次;
-                    # 超时即为心跳检查点。get 在工作线程阻塞, 客户端断开时
-                    # 该 await 随任务取消, 线程最迟在超时后归还。
-                    event = await asyncio.to_thread(q.get, timeout=_HEARTBEAT_S)
-                except queue.Empty:
-                    if time.monotonic() - last_send >= _HEARTBEAT_S:
-                        yield ": ping\n\n"  # SSE 注释帧 — 保活, 不产生 EventSource 事件
+                # 等唤醒或超时; 超时即为心跳检查点 (逐连接 15s 心跳语义不变)
+                await asyncio.wait_for(wake.wait(), timeout=_HEARTBEAT_S)
+                wake.clear()
+                while True:
+                    try:
+                        event = q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if event["scope"] in allowed:
+                        yield sse_format(event)
                         last_send = time.monotonic()
-                    continue
-                if event["scope"] in allowed:
-                    yield sse_format(event)
+                if time.monotonic() - last_send >= _HEARTBEAT_S:
+                    yield ": ping\n\n"  # SSE 注释帧 — 保活, 不产生 EventSource 事件
                     last_send = time.monotonic()
         finally:
             bus.unsubscribe(q)

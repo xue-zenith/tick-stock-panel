@@ -5,14 +5,17 @@
   - 订阅队列有界 (默认 200): 慢消费者丢最旧事件而不是拖垮发布方;
     SSE 断线由客户端换新票据重连补拉 (告警等持久数据另有 REST 出口)。
   - 事件带 required_scope: 流端点按票据 scope 过滤, 票据不放大权限。
+  - 订阅方可带 notify 回调 (发布线程内调用, 必须自兜异常): SSE 端点借此用
+    call_soon_threadsafe 唤醒 async 消费者, 免去每连接一条阻塞线程。
 """
 from __future__ import annotations
 
-import contextlib
 import json
 import queue
 import threading
 import time
+from collections.abc import Callable
+from contextlib import suppress
 from typing import Any
 
 _QUEUE_MAX = 200
@@ -30,18 +33,22 @@ def _serialize(event_type: str, payload: dict[str, Any], scope: str) -> dict[str
 class EventBus:
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._subscribers: list[queue.Queue[dict[str, Any]]] = []
+        self._subscribers: list[tuple[queue.Queue[dict[str, Any]], Callable[[], None] | None]] = []
         self._last_id = 0
 
-    def subscribe(self) -> queue.Queue[dict[str, Any]]:
+    def subscribe(
+        self, notify: Callable[[], None] | None = None,
+    ) -> queue.Queue[dict[str, Any]]:
+        """注册订阅队列。notify: 每次投递后在发布线程调用 (自身必须兜异常),
+        用于唤醒 async 消费者; None 表示纯轮询消费。"""
         q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=_QUEUE_MAX)
         with self._lock:
-            self._subscribers.append(q)
+            self._subscribers.append((q, notify))
         return q
 
     def unsubscribe(self, q: queue.Queue[dict[str, Any]]) -> None:
-        with self._lock, contextlib.suppress(ValueError):
-            self._subscribers.remove(q)
+        with self._lock:
+            self._subscribers = [(sq, n) for sq, n in self._subscribers if sq is not q]
 
     def publish(self, event_type: str, payload: dict[str, Any], scope: str) -> None:
         """广播事件; scope = 订阅方票据需持有的最小 scope。"""
@@ -52,7 +59,7 @@ class EventBus:
             self._last_id = max(int(event["ts"] * 1000), self._last_id + 1)
             event["id"] = self._last_id
             subscribers = list(self._subscribers)
-        for q in subscribers:
+        for q, notify in subscribers:
             try:
                 q.put_nowait(event)
             except queue.Full:
@@ -62,6 +69,10 @@ class EventBus:
                     q.put_nowait(event)
                 except (queue.Empty, queue.Full):
                     pass
+            if notify is not None:
+                # 投递后唤醒 (回调自身兜异常 —— 发布方绝不因单个订阅者失败)
+                with suppress(Exception):
+                    notify()
 
 
 def sse_format(event: dict[str, Any]) -> str:
