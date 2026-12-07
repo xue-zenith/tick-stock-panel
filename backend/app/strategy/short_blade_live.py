@@ -436,33 +436,38 @@ def run_cycle(app_state, snapshot: dict[str, float], *, now=None) -> list[dict]:
         qty = paper.normalize_qty(int(position["qty"]))
         if qty <= 0:
             continue
-        order, error = paper.create_order(
-            data_dir, symbol, "sell", account_id=ACCOUNT_ID, qty=qty,
-            order_type="market", ref_price=float(price), source="short_blade_exit",
-        )
-        if order and not error:
-            order.update({
-                "strategy_id": STRATEGY_ID, "short_blade_role": "exit",
-                "exit_reason": trigger, "signal_time": now.isoformat(),
-                "signal_reference": {
-                    "market_price": float(price), "avg_cost": average_cost,
-                    "pnl": pnl, "open_price": open_price,
-                },
-                "fill_model": "next_quote_snapshot", "capacity_verified": False,
-            })
-            paper.save_order(data_dir, order, ACCOUNT_ID)
-            exit_state[symbol] = {
-                "state": "exit_pending", "order_id": order["id"],
-                "attempt_day": day, "reason": trigger,
-                "updated_at": now.isoformat(),
-            }
-            events.extend(paper_auto.auto_order_events([order], ACCOUNT_ID))
-        else:
-            exit_state[symbol] = {
-                "state": "holding", "attempt_day": day,
-                "reason": f"退出单被拒, 持仓保留: {error or '未知原因'}",
-                "updated_at": now.isoformat(),
-            }
+        # create → 注记 → save 必须在同一账户锁临界区内完成: 行情线程的
+        # evaluate_intraday 与本路径抢同一批订单文件, 若 save 在锁外, create
+        # 与 save 的窗口里 market 单可能已被撮合成 filled, 随后被本处的 stale
+        # pending 写回, 下一 tick 二次撮合 (双重成交/双倍扣现)
+        with paper.account_lock(data_dir, ACCOUNT_ID):
+            order, error = paper.create_order(
+                data_dir, symbol, "sell", account_id=ACCOUNT_ID, qty=qty,
+                order_type="market", ref_price=float(price), source="short_blade_exit",
+            )
+            if order and not error:
+                order.update({
+                    "strategy_id": STRATEGY_ID, "short_blade_role": "exit",
+                    "exit_reason": trigger, "signal_time": now.isoformat(),
+                    "signal_reference": {
+                        "market_price": float(price), "avg_cost": average_cost,
+                        "pnl": pnl, "open_price": open_price,
+                    },
+                    "fill_model": "next_quote_snapshot", "capacity_verified": False,
+                })
+                paper.save_order(data_dir, order, ACCOUNT_ID)
+                exit_state[symbol] = {
+                    "state": "exit_pending", "order_id": order["id"],
+                    "attempt_day": day, "reason": trigger,
+                    "updated_at": now.isoformat(),
+                }
+                events.extend(paper_auto.auto_order_events([order], ACCOUNT_ID))
+            else:
+                exit_state[symbol] = {
+                    "state": "holding", "attempt_day": day,
+                    "reason": f"退出单被拒, 持仓保留: {error or '未知原因'}",
+                    "updated_at": now.isoformat(),
+                }
 
     diagnostic = {"enabled": True, "evaluated_at": now.isoformat(), "exits": exit_state}
     if wall_time < ENTRY_AFTER or wall_time >= time(15, 0):
@@ -488,21 +493,23 @@ def run_cycle(app_state, snapshot: dict[str, float], *, now=None) -> list[dict]:
         if symbol in occupied:
             continue
         qty = paper.qty_from_amount(float(account.get("cash", 0)) * POSITION_PCT, price)
-        order, error = paper.create_order(
-            data_dir, symbol, "buy", account_id=ACCOUNT_ID, qty=qty,
-            order_type="market", ref_price=price, source="short_blade_entry",
-        )
-        if order and not error:
-            order.update({
-                "strategy_id": STRATEGY_ID, "short_blade_role": "entry",
-                "signal_time": event["signal_time"], "signal_ref_price": price,
-                "signal_version": event["signal_version"],
-                "signal_reference": event["reference_market"],
-                "fill_model": "next_quote_snapshot", "capacity_verified": False,
-            })
-            paper.save_order(data_dir, order, ACCOUNT_ID)
-            occupied.add(symbol)
-            events.extend(paper_auto.auto_order_events([order], ACCOUNT_ID))
+        # 同退出路径: create → 注记 → save 全程持账户锁, 防行情线程窗口期撮合
+        with paper.account_lock(data_dir, ACCOUNT_ID):
+            order, error = paper.create_order(
+                data_dir, symbol, "buy", account_id=ACCOUNT_ID, qty=qty,
+                order_type="market", ref_price=price, source="short_blade_entry",
+            )
+            if order and not error:
+                order.update({
+                    "strategy_id": STRATEGY_ID, "short_blade_role": "entry",
+                    "signal_time": event["signal_time"], "signal_ref_price": price,
+                    "signal_version": event["signal_version"],
+                    "signal_reference": event["reference_market"],
+                    "fill_model": "next_quote_snapshot", "capacity_verified": False,
+                })
+                paper.save_order(data_dir, order, ACCOUNT_ID)
+                occupied.add(symbol)
+                events.extend(paper_auto.auto_order_events([order], ACCOUNT_ID))
     diagnostic["orderbook_capacity_verified"] = False
     diagnostic["pending_entry_symbols"] = sorted(
         order["symbol"] for order in paper.load_orders(data_dir, ACCOUNT_ID)

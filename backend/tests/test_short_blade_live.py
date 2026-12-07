@@ -251,3 +251,71 @@ def test_short_blade_account_rule_does_not_trigger_from_generic_strategy_event(t
 
     assert paper_auto.on_rule_events(tmp_path, event, account_id=ACCOUNT) == []
     assert len(paper_auto.on_rule_events(tmp_path, event, account_id="other")) == 1
+
+
+def test_entry_create_save_window_holds_account_lock(tmp_path, monkeypatch):
+    """回归: create → 注记 → save 必须全程持有账户锁。
+
+    若 save 在锁外, create 与 save 的窗口里行情线程可插入 evaluate_intraday
+    撮合该 market 单, 随后被 stale pending 写回, 下一 tick 双重撮合。
+    观察者在窗口期内尝试非阻塞获取账户锁, 拿到即判违规。
+    """
+    import threading
+    import time
+
+    monkeypatch.setattr(paper, "_MIGRATION_DONE", True)
+    paper.create_account(tmp_path, 100_000, account_id=ACCOUNT)
+    paper_auto.create_auto_rule(tmp_path, {
+        "name": "短刀", "match_kind": "strategy", "match_id": "short_blade",
+        "side": "auto", "size_mode": "pct_equity", "size_value": 10,
+        "order_type": "next_open", "cooldown_days": 0, "max_positions": 3,
+        "enabled": True,
+    }, account_id=ACCOUNT)
+    now = datetime(2026, 11, 19, 14, 52, tzinfo=BJ)
+    monkeypatch.setattr(short_blade, "_short_blade_snapshot", lambda: _ak_snapshot(now))
+    monkeypatch.setattr(short_blade, "_minute_signal", lambda *_args, **_kwargs: [{
+        "symbol": SYMBOL, "price": 10.0, "reference_price": 10.0,
+        "signal_time": "2026-11-19T14:51:00", "signal_version": "short_blade_v1",
+        "reference_market": {"minute_time": "2026-11-19T14:51:00"},
+    }])
+
+    window = threading.Event()
+    breach = threading.Event()
+    real_create, real_save = paper.create_order, paper.save_order
+
+    def create_then_open_window(*args, **kwargs):
+        result = real_create(*args, **kwargs)
+        window.set()
+        time.sleep(0.02)  # 拉宽可观测窗口; 修复后锁被本线程持有, 观察者拿不到
+        return result
+
+    def save_then_close_window(*args, **kwargs):
+        result = real_save(*args, **kwargs)
+        window.clear()
+        return result
+
+    monkeypatch.setattr(paper, "create_order", create_then_open_window)
+    monkeypatch.setattr(paper, "save_order", save_then_close_window)
+    account_mutex = paper.account_lock(tmp_path, ACCOUNT)
+
+    def observer():
+        if not window.wait(timeout=3.0):
+            return
+        while window.is_set() and not breach.is_set():
+            if account_mutex.acquire(blocking=False):
+                breach.set()
+                account_mutex.release()
+
+    observer_thread = threading.Thread(target=observer, daemon=True)
+    observer_thread.start()
+    try:
+        state = SimpleNamespace(repo=SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path)))
+        short_blade.run_cycle(state, {SYMBOL: 10.0}, now=now)
+    finally:
+        window.clear()
+        observer_thread.join(timeout=2.0)
+
+    assert not breach.is_set(), "create→save 窗口内账户锁被并发获取, 行情线程可插入撮合"
+    order = next(o for o in paper.load_orders(tmp_path, ACCOUNT) if o["side"] == "buy")
+    assert order["status"] == "pending"
+    assert order["short_blade_role"] == "entry"
