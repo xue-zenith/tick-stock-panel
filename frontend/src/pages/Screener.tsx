@@ -691,6 +691,7 @@ export function Screener() {
     setTableVisibleKey(syms.join(','))   // 相同 key 的 setState 不触发重渲染
   }, [])
 
+  const minuteFetchedKeyRef = useRef<string | null>(null)
   const minuteBatch = useQuery({
     queryKey: QK.minuteBatch(),
     // 增量轮询: 读缓存以最后一根为 since 只拉新增, 按 (symbol, datetime) upsert
@@ -706,6 +707,9 @@ export function Screener() {
         && reqSymbols.length > MINUTE_SEED_MAX) {
         reqSymbols = reqSymbols.slice(0, MINUTE_SEED_MAX)
       }
+      // 记录本轮实际请求集合: 首挂跳过分支据此判断首轮 fetch 是否真的覆盖了
+      // 视图集合 (共享键被别页拉过且仍在 staleTime 内时, TanStack 会跳过 fetch)
+      minuteFetchedKeyRef.current = reqSymbols.join(',')
       return fetchMinuteBatchIncremental(qc, reqSymbols, fullMinuteHealthy)
     },
     enabled: intradayVisible && documentVisible && intradayRequestSymbols.length > 0,
@@ -728,9 +732,11 @@ export function Screener() {
     if (lastVisibleKeyRef.current === desiredKey) return
     const prevKey = lastVisibleKeyRef.current
     lastVisibleKeyRef.current = desiredKey
-    // 首次: 非虚拟化列表首轮 queryFn 已按全量发出, 不额外触发; 大列表首轮只有
-    // 头部播种, 视口可能落在别处 → 也补拉一次
-    if (prevKey === null && displayRows.length <= VIRTUAL_LIST_THRESHOLD) return
+    // 首次: 非虚拟化小列表且首轮 queryFn 确实覆盖了本集合 → 不额外触发;
+    // fetch 被共享键缓存跳过 (minuteFetchedKeyRef 是别页集合或 null) 或大列表
+    // 首轮只有头部播种 → 补拉一次
+    if (prevKey === null && displayRows.length <= VIRTUAL_LIST_THRESHOLD
+      && minuteFetchedKeyRef.current === desiredKey) return
     const t = setTimeout(() => {
       qc.invalidateQueries({ queryKey: QK.minuteBatch() })
     }, 300)

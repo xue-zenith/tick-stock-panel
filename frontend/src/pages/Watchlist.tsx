@@ -939,6 +939,7 @@ export function Watchlist() {
   // 会造成 40 万级分钟对象常驻 — 视口集合就绪后各轮只拉视口, 缓存按 LRU 淘汰
   // 视口外序列 (见 lib/minuteBatchIncremental.ts)。
   const minuteRequestSymbolsRef = useRef<string[] | null>(null)
+  const minuteFetchedKeyRef = useRef<string | null>(null)
   const minuteBatch = useQuery({
     queryKey: QK.minuteBatch(),
     // 增量轮询 (prefer_local): 读缓存以最后一根为 since 只拉新增, 本地合并为
@@ -947,9 +948,16 @@ export function Watchlist() {
     // 视口未就绪时: 小列表全量, 大列表先拉头部播种 (effect 填充视口后防抖补拉)
     queryFn: () => {
       let reqSymbols = minuteRequestSymbolsRef.current ?? minuteSymbols
-      if (minuteRequestSymbolsRef.current == null && reqSymbols.length > MINUTE_SEED_MAX) {
+      // 播种只针对会虚拟化的大列表: ≤ 阈值的列表永远不会上报视口, 若也播种,
+      // 第 MINUTE_SEED_MAX 行之后的分时会永久空白 (c8cb90a4 只修了 Screener 侧)
+      if (minuteRequestSymbolsRef.current == null
+        && minuteSymbols.length > VIRTUAL_LIST_THRESHOLD
+        && reqSymbols.length > MINUTE_SEED_MAX) {
         reqSymbols = reqSymbols.slice(0, MINUTE_SEED_MAX)
       }
+      // 记录本轮实际请求集合: 首挂跳过分支据此判断首轮 fetch 是否真的覆盖了
+      // 视图集合 (共享键被别页拉过且仍在 staleTime 内时, TanStack 会跳过 fetch)
+      minuteFetchedKeyRef.current = reqSymbols.join(',')
       return fetchMinuteBatchIncremental(qc, reqSymbols, true)
     },
     enabled: intradayVisible && minuteSymbols.length > 0 && !groupCardsOpen,
@@ -1432,9 +1440,10 @@ export function Watchlist() {
     if (lastVisibleKeyRef.current === minuteVisibleKey) return
     const prevKey = lastVisibleKeyRef.current
     lastVisibleKeyRef.current = minuteVisibleKey
-    // 首次: 小列表播种轮已按全量发出, 不额外触发; 大列表首轮只有头部兜底播种,
-    // 视口可能落在别处 → 也补拉一次
-    if (prevKey === null && minuteSymbols.length <= MINUTE_SEED_MAX) return
+    // 首次: 小列表且首轮 queryFn 确实覆盖了本集合 → 不额外触发; fetch 被共享
+    // 键缓存跳过或大列表只有头部播种 → 补拉一次
+    if (prevKey === null && minuteSymbols.length <= MINUTE_SEED_MAX
+      && minuteFetchedKeyRef.current === minuteVisibleKey) return
     // 视口集合变化 (滚动到新区段) → 防抖 300ms 补拉一次, 新滚入的 symbol 即时就绪
     const t = setTimeout(() => {
       qc.invalidateQueries({ queryKey: QK.minuteBatch() })
