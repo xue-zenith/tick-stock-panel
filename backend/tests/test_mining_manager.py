@@ -367,3 +367,17 @@ def test_shutdown_sets_cancel_uses_bounded_join_and_keeps_history(
     assert manager.store.get(run_id) is not None
     with pytest.raises(RuntimeError, match="shut down"):
         manager.start({"factor_names": ["new"]}, "data-v1")
+
+
+def test_record_progress_skips_after_terminal_status(make_manager) -> None:
+    """回归 (dc513bea): cancel 落在 manager 限频门与落盘之间时, progress
+    事件/summary 不再排到 cancelled 之后。终态判定已下沉到 store 锁内。"""
+    manager = make_manager(lambda task, emit, cancel_event: {})
+
+    run_id = manager.store.create({"factor_names": ["f1"]}, "fp-v1")["run_id"]
+    manager.store.transition_status(run_id, "cancelled")
+
+    # cancel_event 未置位: 模拟 cancel 发生在限频检查之后、落盘之前的窗口
+    manager._record_progress(run_id, {"pct": 50}, threading.Event())
+
+    assert [e["type"] for e in manager.store.read_events(run_id)] == []

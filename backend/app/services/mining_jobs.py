@@ -256,8 +256,15 @@ class MiningRunStore:
         run_id: str,
         event_type: str,
         payload: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Append a compact event, retaining only the most recent ``MAX_EVENTS`` entries."""
+        *,
+        skip_if_terminal: bool = False,
+    ) -> dict[str, Any] | None:
+        """Append a compact event, retaining only the most recent ``MAX_EVENTS`` entries.
+
+        ``skip_if_terminal``: 锁内判定 run 已到终态则静默跳过 (返回 None)。
+        供后台进度路径使用 —— cancel 落在 manager 限频门与落盘之间时,
+        progress 事件不再排到 cancelled 之后造成事件序错乱。
+        """
         safe_run_id = self._validate_run_id(run_id)
         if not isinstance(event_type, str):
             raise MiningRunValidationError("event_type must be a string")
@@ -281,7 +288,9 @@ class MiningRunStore:
             )
 
         with _STORE_LOCK:
-            self._required_manifest(safe_run_id)
+            manifest = self._required_manifest(safe_run_id)
+            if skip_if_terminal and manifest.get("status") in TERMINAL_RUN_STATUSES:
+                return None
             path = self._run_dir(safe_run_id) / "events.jsonl"
             events = self._read_events_path(path)
             next_id = max((event["id"] for event in events), default=0) + 1

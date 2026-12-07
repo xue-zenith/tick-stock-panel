@@ -240,7 +240,10 @@ class MiningJobManager:
             if now - self._progress_write_at.get(run_id, 0.0) < _PROGRESS_WRITE_INTERVAL_S:
                 return
             self._progress_write_at[run_id] = now
-        self._store.append_event(run_id, "progress", progress)
+        # 终态判定下沉到 store 锁内: cancel 落在限频门与落盘之间的窗口里,
+        # progress 事件/summary 不再排到 cancelled 之后
+        if self._store.append_event(run_id, "progress", progress, skip_if_terminal=True) is None:
+            return
         self._store.write_summary(run_id, {"progress": progress})
 
     def _finish_success(
