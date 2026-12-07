@@ -617,12 +617,14 @@ export function Screener() {
   })
   const lastFetchedSymbolsKeyRef = useRef<string | null>(null)
   useEffect(() => {
-    if (!dailyKVisible || !klineBatch.isSuccess) return
-    if (resultSymbolsKey === lastFetchedSymbolsKeyRef.current) return
-    // 拉取失败时也要能重试 (isError 变化触发本 effect)
-    const t = setTimeout(() => {
-      if (resultSymbolsKey !== lastFetchedSymbolsKeyRef.current) klineBatch.refetch()
-    }, 1000)
+    if (!dailyKVisible || !resultSymbolsKey) return
+    // 失败态也要能自愈: 键变化或上一轮拉取失败均调度重试 (isError 变化触发
+    // 本 effect)。单键化后首拉失败不再靠换键自愈, 必须显式重试, 否则同页面
+    // 会话内日K列对所有后续结果集持续空白。首次在途加载 (pending) 不额外补枪。
+    const needsRetry = klineBatch.isError
+      || (klineBatch.isSuccess && resultSymbolsKey !== lastFetchedSymbolsKeyRef.current)
+    if (!needsRetry) return
+    const t = setTimeout(() => klineBatch.refetch(), 1000)
     return () => clearTimeout(t)
   }, [resultSymbolsKey, dailyKVisible, klineBatch.isSuccess, klineBatch.isError, klineBatch.refetch])
   const klineData = dailyKVisible ? (klineBatch.data?.data ?? {}) : {}
@@ -668,6 +670,10 @@ export function Screener() {
   const intradayRequestSymbols = useMemo(
     () => [...new Set(allIntradaySymbols)].sort(),
     [allIntradaySymbols],
+  )
+  const intradaySymbolsKey = useMemo(
+    () => intradayRequestSymbols.join(','),
+    [intradayRequestSymbols],
   )
 
   // 视口感知: 虚拟器渲染中的 symbol 集合, 由 ScreenerTable 的 onVisibleRowsChange
@@ -717,7 +723,7 @@ export function Screener() {
   // 新引用不会触发补拉。
   const lastVisibleKeyRef = useRef<string | null>(null)
   useEffect(() => {
-    const desiredKey = tableVisibleKey || intradayRequestSymbols.join(',')
+    const desiredKey = tableVisibleKey || intradaySymbolsKey
     if (!desiredKey) return
     if (lastVisibleKeyRef.current === desiredKey) return
     const prevKey = lastVisibleKeyRef.current
@@ -729,7 +735,10 @@ export function Screener() {
       qc.invalidateQueries({ queryKey: QK.minuteBatch() })
     }, 300)
     return () => clearTimeout(t)
-  }, [tableVisibleKey, intradayRequestSymbols, displayRows, qc])
+    // deps 只留原始值 key: 轮询产生的同集合新数组引用不重跑本 effect, 防止
+    // 防抖定时器被 cleanup 取消后因 key 未变不再重排 (新滚入行的补拉丢失)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tableVisibleKey, intradaySymbolsKey])
 
   // 扩展列迷你图按本列显示周期读取, 未指定时跟随数据表默认。
   const extChartColumns = useMemo(
