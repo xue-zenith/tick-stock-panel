@@ -1075,8 +1075,9 @@ def _prev_close(data_dir: Path, symbol: str, asset_type: str, day: str) -> float
 # 基准指数收盘按日 memo: 历史分区一经定版不可变, 结算/空洞回填对同一日期
 # 反复调用 (每账户 × 每空洞日); 此前每次都 scan 整棵 kline_index_daily 树
 # (~276 个 date= 分区), 持账户锁秒级。仅缓存严格早于今天的日期 (当日分区
-# 仍可能被实时写入)。
-_INDEX_CLOSE_MEMO: dict[tuple[str, str], float | None] = {}
+# 仍可能被实时写入)。键含分区目录签名 (存在性 + mtime): 历史分区可能滞后
+# 回补, 裸 (data_dir, day) 键会把"分区未建"的 None 永久缓存成空洞。
+_INDEX_CLOSE_MEMO: dict[tuple[str, str, bool, int], float | None] = {}
 
 
 def _index_close(data_dir: Path, day: str) -> float | None:
@@ -1084,6 +1085,12 @@ def _index_close(data_dir: Path, day: str) -> float | None:
     today = cn_today().isoformat()
     memo_key = (str(data_dir), day)
     if day < today:
+        part = data_dir / "kline_index_daily" / f"date={day}"
+        try:
+            st = part.stat()
+            memo_key = (str(data_dir), day, True, st.st_mtime_ns)
+        except OSError:
+            memo_key = (str(data_dir), day, False, 0)
         cached = _INDEX_CLOSE_MEMO.get(memo_key, _MISS)
         if cached is not _MISS:
             return cached
