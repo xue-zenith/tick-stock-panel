@@ -88,8 +88,11 @@ async def event_stream(ticket: str = ""):
             yield sse_format({"type": "hello", "scope": "*", "data": {"scopes": scopes}, "ts": time.time()})
             last_send = time.monotonic()
             while True:
-                # 等唤醒或超时; 超时即为心跳检查点 (逐连接 15s 心跳语义不变)
-                await asyncio.wait_for(wake.wait(), timeout=_HEARTBEAT_S)
+                # 等唤醒或超时; 超时即为心跳检查点 (逐连接 15s 心跳语义不变)。
+                # 必须吞掉空闲超时: wait_for 超时走异常路径, 未捕获会杀死整条
+                # SSE 连接 (旧实现靠 except queue.Empty 进入 ping 分支)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(wake.wait(), timeout=_HEARTBEAT_S)
                 wake.clear()
                 while True:
                     try:

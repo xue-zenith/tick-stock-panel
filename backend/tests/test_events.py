@@ -192,3 +192,23 @@ async def test_event_stream_rejects_bad_ticket():
     assert response.status_code == 401
     response = await events_api.event_stream(ticket="")
     assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_event_stream_idle_sends_ping_and_survives(monkeypatch: pytest.MonkeyPatch):
+    # 回归: 空闲超过一个心跳周期不得断流。事件驱动唤醒改造后, wait_for 的
+    # 空闲超时若未被捕获 (TimeoutError 从生成器逃逸), SSE 连接被服务端杀死,
+    # 前端陷入 ~15s 一次的无限重连循环, 重连窗口内的事件永久丢失。
+    from app.api import events as events_api
+
+    monkeypatch.setattr(events_api, "_HEARTBEAT_S", 0.05)
+    ticket, _ = event_tickets.issue(["read:analysis"])
+    response = await events_api.event_stream(ticket=ticket)
+    agen = response.body_iterator
+    hello = await asyncio.wait_for(agen.__anext__(), timeout=3)
+    assert "event: hello" in hello
+    # 连续两个空闲周期 (期间不发布任何事件): 均应收到 ping 注释帧且连接保活
+    for _ in range(2):
+        frame = await asyncio.wait_for(agen.__anext__(), timeout=3)
+        assert frame.startswith(": ping"), frame
+    await agen.aclose()
