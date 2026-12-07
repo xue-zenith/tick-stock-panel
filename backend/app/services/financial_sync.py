@@ -298,7 +298,9 @@ def _refresh_financials_views(data_dir: Path) -> None:
 # 表级 mtime memo: 财务表仅在手动/每周同步时重写 (mtime 变化自动失效),
 # 命中率 ≈100%; 5 个 UI 端点 + 两个 analyzer + 工具调用共享同一份帧。
 # polars DataFrame 只读操作 (filter/select) 不突变, 共享安全。
-_FINANCIAL_DF_MEMO: dict[str, tuple[int, int, pl.DataFrame]] = {}
+# 键含 data_dir: 生产进程内 data_dir 固定, 但测试会复制多份目录
+# (copystat 可使 (mtime,size) 相同), 缺路径维度会跨目录串帧。
+_FINANCIAL_DF_MEMO: dict[tuple[str, str], tuple[int, int, pl.DataFrame]] = {}
 
 
 def get_financial_df(data_dir: Path, table: str) -> pl.DataFrame:
@@ -311,7 +313,8 @@ def get_financial_df(data_dir: Path, table: str) -> pl.DataFrame:
     except OSError as e:
         logger.warning("读取 financials/%s 失败: %s", table, e)
         return pl.DataFrame()
-    cached = _FINANCIAL_DF_MEMO.get(table)
+    memo_key = (str(data_dir), table)
+    cached = _FINANCIAL_DF_MEMO.get(memo_key)
     if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
         return cached[2]
     try:
@@ -319,7 +322,7 @@ def get_financial_df(data_dir: Path, table: str) -> pl.DataFrame:
     except Exception as e:  # noqa: BLE001
         logger.warning("读取 financials/%s 失败: %s", table, e)
         return pl.DataFrame()
-    _FINANCIAL_DF_MEMO[table] = (stat.st_mtime_ns, stat.st_size, df)
+    _FINANCIAL_DF_MEMO[memo_key] = (stat.st_mtime_ns, stat.st_size, df)
     return df
 
 
