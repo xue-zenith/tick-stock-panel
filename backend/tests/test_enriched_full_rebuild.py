@@ -235,3 +235,48 @@ def test_history_window_batched_equals_direct(tmp_path):
         df_hist.clone(), tmp_path, sym_batch=2
     )
     assert batched.sort(["symbol", "date"]).equals(direct.sort(["symbol", "date"]))
+
+
+def _patch_disk_free(monkeypatch, free: int) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        pipeline.shutil, "disk_usage", lambda _p: SimpleNamespace(free=free)
+    )
+
+
+def _disk_preflight_fixture(tmp_path) -> int:
+    """400 标的 × 3 日的日K树, 返回日K总字节数 (供构造低于门槛的剩余空间)。"""
+    _write_daily_multi(
+        tmp_path,
+        [f"6000{i:02d}.SH" for i in range(400)],
+        ["2026-07-01", "2026-07-02", "2026-07-03"],
+    )
+    return sum(
+        p.stat().st_size for p in (tmp_path / "kline_daily").rglob("*.parquet")
+    )
+
+
+def test_disk_preflight_rejects_full_rebuild_when_free_under_budget(tmp_path, monkeypatch):
+    """剩余空间低于 2× 日K体量时, 全量重建先失败并给出可操作原因。"""
+    daily_bytes = _disk_preflight_fixture(tmp_path)
+    _patch_disk_free(monkeypatch, max(daily_bytes // 2, 1))
+    monkeypatch.setattr(pipeline, "compute_enriched", _fake_compute_enriched)
+
+    with pytest.raises(RuntimeError, match="磁盘剩余空间不足"):
+        pipeline.run_pipeline(data_dir=tmp_path)
+
+
+def test_disk_preflight_scales_budget_for_partial_recompute(tmp_path, monkeypatch):
+    """回归 (c8811f2c): 局部重算只 spill 过滤后的数据, 同样的低剩余空间
+    不得再按全量体量门槛误拒。"""
+    daily_bytes = _disk_preflight_fixture(tmp_path)
+    _patch_disk_free(monkeypatch, max(daily_bytes // 2, 1))
+    monkeypatch.setattr(pipeline, "compute_enriched", _fake_compute_enriched)
+
+    written = pipeline.run_pipeline(data_dir=tmp_path, symbols=["600000.SH"])
+
+    assert written > 0
+    assert pl.read_parquet(
+        tmp_path / "kline_daily_enriched" / "date=2026-07-01" / "part.parquet"
+    )["symbol"].to_list() == ["600000.SH"]

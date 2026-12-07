@@ -1567,7 +1567,7 @@ def recompute_daily_symbols(
     written = 0
     total = (len(selected) + batch_size - 1) // batch_size
     # 磁盘余量预检 (与 _run_pipeline_impl 同口径): spill ≈ repair files 一份排序副本
-    repair_bytes = sum(p.stat().st_size for p in files if p.is_file())
+    repair_bytes = sum(_parquet_bytes(p) for p in files)
     try:
         free_bytes = shutil.disk_usage(root).free
     except OSError:
@@ -1636,6 +1636,18 @@ def recompute_daily_symbols(
     repo.refresh_view("kline_enriched" if asset_type == "stock" else table, str(root / table / "**/*.parquet"))
     repo.invalidate_enriched_asset(asset_type)
     return written
+
+
+def _parquet_bytes(p: Path) -> int:
+    """Parquet 文件瞬时体量; 与并发写方 (实时 flush/修补重写) 竞态时按 0 计。
+
+    磁盘预检的文件清单收集与逐文件 stat 之间文件可能消失/被原子替换,
+    裸 FileNotFoundError 会炸掉整条管道, 瞬时缺失不影响预检结论。
+    """
+    try:
+        return p.stat().st_size if p.is_file() else 0
+    except OSError:
+        return 0
 
 
 def run_pipeline(data_dir: Path | None = None,
@@ -1849,8 +1861,15 @@ def _run_pipeline_impl(data_dir: Path | None = None,
     # 文件列表只收集一次, 批间复用 (避免每批重新展开 glob)
     daily_files = sorted(str(p) for p in daily_dir.rglob("*.parquet"))
     lf_all = scan_daily_parquet(daily_files, cast_options=_cast)
+    universe_syms: int | None = None
     if symbols:
         sym_set = set(symbols)
+        # 过滤前统计全库标的数: 局部模式磁盘预检按重算占比缩放的分母
+        universe_syms = int(
+            lf_all.select(pl.col("symbol").n_unique())
+            .collect(engine="streaming")
+            .item()
+        )
         lf_all = lf_all.filter(pl.col("symbol").is_in(list(sym_set)))
 
     all_symbols = (
@@ -1889,17 +1908,25 @@ def _run_pipeline_impl(data_dir: Path | None = None,
     spill_dir: Path | None = None
     _sweep_stale_staging(d)
     # 磁盘余量预检: spill ≈ 原始日K一份排序副本 (全量模式另有 enriched 暂存),
-    # 峰值 ≈ 2× 日K体量。低剩余空间时先失败并给出可操作原因, 而不是把盘填满、
+    # 峰值 ≈ 2× 估计体量。低剩余空间时先失败并给出可操作原因, 而不是把盘填满、
     # 先打断实时行情 flush/DuckDB 等无关写入方。
-    daily_bytes = sum(p.stat().st_size for p in daily_dir.rglob("*.parquet") if p.is_file())
+    daily_bytes = sum(_parquet_bytes(Path(p)) for p in daily_files)
+    # 局部模式实际只 spill 过滤后的数据, 按重算标的占全库比例缩放估计,
+    # 避免几只标的的小范围重算被全量体量门槛误拒
+    if symbols and universe_syms:
+        budget_bytes = daily_bytes * len(sym_set) // universe_syms
+        budget_note = "2× 日K体量按重算标的占比缩放"
+    else:
+        budget_bytes = daily_bytes
+        budget_note = "2× 日K体量"
     try:
         free_bytes = shutil.disk_usage(d).free
     except OSError:
         free_bytes = None
-    if free_bytes is not None and free_bytes < daily_bytes * 2:
+    if free_bytes is not None and free_bytes < budget_bytes * 2:
         raise RuntimeError(
-            f"磁盘剩余空间不足: 需 ≥2× 日K体量 (~{daily_bytes * 2 / 1e9:.1f}GB) 做排序暂存, "
-            f"当前仅剩 {free_bytes / 1e9:.1f}GB。请清理数据目录所在盘后重试"
+            f"磁盘剩余空间不足: 预计暂存峰值 ~{budget_bytes * 2 / 1e9:.1f}GB "
+            f"({budget_note}), 当前仅剩 {free_bytes / 1e9:.1f}GB。请清理数据目录所在盘后重试"
         )
 
     try:
