@@ -352,6 +352,11 @@ class StrategyDependencyResolver:
             "signal_limit_up",
             "signal_limit_down",
         }
+        # price_limit_pct 是引擎物化列, 不在 ENRICHED_STORAGE_COLS 里, 会被
+        # _resolve_base_columns 的存储列交集丢弃; 策略显式声明时必须保留进矩阵
+        # 字段, 否则 compute_signals 运行期报 unsupported matrix feature。
+        if "price_limit_pct" in required_features:
+            matrix_columns.add("price_limit_pct")
         return ResolvedFeaturePlan(
             base_columns=base_columns,
             intermediate_columns=frozenset(),
