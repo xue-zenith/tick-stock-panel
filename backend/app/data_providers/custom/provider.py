@@ -12,25 +12,32 @@ from typing import Any
 
 import httpx
 import polars as pl
+from tivelo_data.http import config as research_config
+from tivelo_data.http.client import DAILY_FIELDS, CheckedDailyClient
 
 from app.config import settings
 from app.data_providers.base import AssetType, ProviderRequestError
-from app.data_providers.custom.config import CustomSourceConfig, DatasetConfig
+from app.data_providers.custom.config import CN_RAW_DAILY_PROFILE, CustomSourceConfig, DatasetConfig
 from app.data_providers.custom.mapper import (
     apply_transforms,
-    datetime_payload,
-    extract_rows,
     map_rows,
 )
-from app.data_providers.minute_stream import RequestPacer
 from app.data_providers.normalizer import normalize_adj_factors, normalize_daily
+from app.data_providers.rate_limits import chunked, sleep_between_batches
 from app.market_time import cn_now
-from app.tickflow.rate_limits import chunked, sleep_between_batches
 
 logger = logging.getLogger(__name__)
 
+# Keep saved declarations readable when the independent Data release is rolled back.
+CN_EX_FACTOR_PROFILE = "cn.equity.ex-factor.events.v1"
+RESEARCH_PROFILES = {
+    "daily": (CN_RAW_DAILY_PROFILE,),
+    "adj_factor": (CN_EX_FACTOR_PROFILE,),
+    "minute": ("cn.equity.regular.1m.raw.lot100.start.v1", "cn.equity.regular.1m.raw.lot100.end.v1"),
+}
+
 _REQUIRED = {
-    "daily": {"symbol", "date", "open", "high", "low", "close", "volume", "amount"},
+    "daily": DAILY_FIELDS,
     "adj_factor": {"symbol", "trade_date", "ex_factor"},
     "realtime": {"symbol", "last_price", "prev_close", "open", "high", "low", "volume"},
     "minute": {"symbol", "datetime", "open", "high", "low", "close", "volume"},
@@ -97,22 +104,38 @@ def _normalize_pct_units(
     return df
 
 
-class GenericHTTPProvider:
-    """HTTP-backed custom source. It only handles fetching and schema mapping.
+class _LeasedHTTPClient:
+    """代理真实 httpx.Client: 每次请求先租约后释放, close 等在途请求归还。
 
-    httpx.Client 本身可以多线程共用, 但 close() 是销毁性的: 实测在请求在途时关闭
-    同一个 client, 在途请求会以 ReadTimeout 失败 (不是 ConnectionError, 很难归因)。
-    所以客户端用引用计数管理: 每次请求先租约、后释放, rebuild_client()/close()
-    只换下当前 entry 并标记, 等最后一个租约归还时才真正关闭旧 client。
+    CheckedDailyClient 基类直接持有 self._client 并就地 close(); 本代理让
+    基类的请求路径也走租约计数, 在途请求不再被 rebuild/close 打成 ReadTimeout。
     """
 
+    def __init__(self, provider: GenericHTTPProvider) -> None:
+        self._provider = provider
+
+    def request(self, *args, **kwargs):
+        entry = self._provider._lease_client()
+        try:
+            return self._provider._real_client.request(*args, **kwargs)
+        finally:
+            self._provider._release_client(entry)
+
+    def __getattr__(self, name):
+        return getattr(self._provider._real_client, name)
+
+
+class GenericHTTPProvider(CheckedDailyClient):
+    """HTTP-backed custom source. It only handles fetching and schema mapping."""
+
     def __init__(self, config: CustomSourceConfig) -> None:
-        self.config = config
-        self.name = config.name
+        super().__init__(config, lambda name: _token_from_env(name))
+        # 租约机制: entry = [client, 在用租约数, 是否已换下] —— 与 ManagedProvider 同构。
+        # 基类的 self._client 换成代理, 请求路径全部计入租约; _real_client 才是真连接。
         self._lock = threading.Lock()
-        # entry = [client, 在用租约数, 是否已换下] —— 与 ManagedProvider 同构
-        self._current: list = [self._new_client(), 0, False]
-        self._minute_pacer = RequestPacer()
+        self._real_client = self._client
+        self._client = _LeasedHTTPClient(self)
+        self._current: list = [self._real_client, 0, False]
 
     @staticmethod
     def _new_client() -> httpx.Client:
@@ -141,6 +164,7 @@ class GenericHTTPProvider:
             logger.warning("custom provider client close failed", exc_info=False)
 
     def close(self) -> None:
+        """永久停用: 等在途请求归还后关闭 (基类语义 + 租约安全)。"""
         with self._lock:
             entry = self._current
             if entry[2]:
@@ -153,28 +177,34 @@ class GenericHTTPProvider:
     def rebuild_client(self) -> None:
         """关闭旧 httpx 客户端并新建一个, 用于健康检查自愈。
 
-        与 __init__ 的构造逻辑保持一致 (统一 timeout, 无自定义 headers/auth);
-        调用方健康检查器检测到连接池僵死时调用, 下一轮 get_realtime() 拿到全新池。
-
         旧客户端不在换下的瞬间关闭, 而是等它的在途请求全部归还 —— 否则自愈动作
         本身会把正在跑的请求打成 ReadTimeout, 看起来像又一次网络故障。
-
-        已 close() 的 provider 不做重建 (与 ManagedProvider 同语义): 否则一次
-        close 之后的自愈会把它悄悄复活, 生命周期状态自相矛盾。
+        已 close() 的 provider 不做重建: 否则一次 close 之后的自愈会把它悄悄复活。
         """
         with self._lock:
             if self._current[2]:
                 raise ProviderRequestError(f"数据源 {self.name} 已关闭")
             old = self._current
-            self._current = [self._new_client(), 0, False]
+            new_client = self._new_client()
+            self._real_client = new_client
+            self._current = [new_client, 0, False]
             old[2] = True
             close = old[1] == 0
         if close:
             self._close_client(old[0])
 
+
     def validate(self) -> list[str]:
         errors: list[str] = []
         for dataset, cfg in self.config.datasets.items():
+            if cfg.research_profile is not None and cfg.research_profile not in RESEARCH_PROFILES.get(dataset, ()):
+                errors.append(f"{dataset}: unknown research profile")
+            if dataset == "minute" and cfg.research_profile in RESEARCH_PROFILES["minute"]:
+                check = getattr(research_config, "minute_mapping_error", None)
+                if check and (error := check(cfg, self.config.auth)):
+                    errors.append(f"{dataset}: {error}")
+            if cfg.research_profile == CN_EX_FACTOR_PROFILE and cfg.transforms:
+                errors.append(f"{dataset}: the research profile requires ISO ex-dates and untransformed event ratios")
             if not cfg.url:
                 errors.append(f"{dataset}: url is required")
             required = _REQUIRED.get(dataset)
@@ -269,6 +299,7 @@ class GenericHTTPProvider:
                 len(failed), len(symbols), ", ".join(failed[:20]),
             )
         return pl.concat(frames, how="diagonal_relaxed") if frames else pl.DataFrame()
+
 
     def get_adj_factors(
         self,
@@ -570,76 +601,10 @@ class GenericHTTPProvider:
             "preview": df.head(5).to_dicts() if not df.is_empty() else [],
         }
 
-    def _dataset(self, name: str) -> DatasetConfig:
-        cfg = self.config.datasets.get(name)
-        if not cfg:
-            raise ValueError(f"Custom data source '{self.name}' does not configure dataset '{name}'")
-        return cfg
 
     def _mapped_frame(self, cfg: DatasetConfig, rows: list[dict]) -> pl.DataFrame:
         df = map_rows(rows, cfg.field_map)
         return apply_transforms(df, cfg.transforms)
-
-    def _request_rows(
-        self,
-        cfg: DatasetConfig,
-        *,
-        symbols: list[str] | None = None,
-        start_time: datetime | None = None,
-        end_time: datetime | None = None,
-        override_params: dict[str, Any] | None = None,
-        override_body: dict[str, Any] | None = None,
-    ) -> list[dict]:
-        headers, auth_params = self._auth_parts()
-        params = dict(cfg.params)
-        params.update(auth_params)
-        if override_params:
-            params.update(override_params)
-        body = dict(cfg.body)
-        if override_body:
-            body.update(override_body)
-        if symbols:
-            body[cfg.symbols_param] = symbols
-            params.setdefault(cfg.symbols_param, ",".join(symbols))
-        start_value = datetime_payload(start_time)
-        end_value = datetime_payload(end_time)
-        if start_value:
-            body[cfg.start_param] = start_value
-            params.setdefault(cfg.start_param, start_value)
-        if end_value:
-            body[cfg.end_param] = end_value
-            params.setdefault(cfg.end_param, end_value)
-
-        method = cfg.method.upper()
-        request_kwargs: dict[str, Any] = {"headers": headers, "timeout": cfg.timeout}
-        if method == "GET":
-            request_kwargs["params"] = params
-        else:
-            request_kwargs["params"] = auth_params
-            request_kwargs["json"] = body
-        entry = self._lease_client()
-        try:
-            resp = entry[0].request(method, cfg.url, **request_kwargs)
-            resp.raise_for_status()
-            return extract_rows(resp.json(), cfg.response_path)
-        finally:
-            self._release_client(entry)
-
-    def _auth_parts(self) -> tuple[dict[str, str], dict[str, str]]:
-        auth = self.config.auth
-        if auth.type == "none":
-            return {}, {}
-        token = _token_from_env(auth.token_env) if auth.token_env else None
-        if not token:
-            logger.warning("custom data source %s auth token is not set", self.name)
-            return {}, {}
-        if auth.type == "bearer":
-            return {auth.header: f"Bearer {token}"}, {}
-        if auth.type == "header":
-            return {auth.header: token}, {}
-        if auth.type == "query":
-            return {}, {auth.param: token}
-        return {}, {}
 
 
 def _normalize_depth_levels(value: Any) -> list[list[float]]:

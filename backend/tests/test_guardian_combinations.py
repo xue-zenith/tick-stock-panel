@@ -227,7 +227,7 @@ class _FakeEngine:
 
 def test_publish_slot_limit_blocks_when_full(tmp_path, monkeypatch):
     """名额满: publish 拒绝并给出指引; 上限 0 = 不限。"""
-    from tests.test_mining_candidates import _create_run, _real_service
+    from test_mining_candidates import _create_run, _real_service
 
     store, run_id, signature = _create_run(tmp_path)
     service, engine = _real_service(tmp_path, store)

@@ -21,7 +21,7 @@ import yaml
 from app import secrets_store
 from app.config import settings
 
-from .capabilities import Cap, CapabilityLimits, CapabilitySet
+from app.data_providers.capability_set import Cap, CapabilityLimits, CapabilitySet
 
 logger = logging.getLogger(__name__)
 
@@ -287,6 +287,11 @@ def _load_cached_capset(cache_path: Path) -> CapabilitySet | None:
         return _capset_from_json(cached)
     except Exception:  # noqa: BLE001
         return None
+
+
+def cached_tickflow_capabilities() -> CapabilitySet | None:
+    """Read vendor capability limits for an offline plan without triggering a probe."""
+    return _load_cached_capset(settings.data_dir / _CAPSET_CACHE_FILE)
 
 
 def detect_capabilities(force: bool = False) -> CapabilitySet:

@@ -1,7 +1,7 @@
 /**
  * 配置备份面板 — 导出/导入用户配置, 解决切换设备配置丢失。
  *
- * 导出: 按类别勾选 (默认全选、密钥除外), 服务端打包 ZIP 直链下载。
+ * 导出: 按类别勾选 (默认全选、密钥除外), 服务端打包 ZIP 后下载。
  * 导入: 上传 → inspect 预览 (类别条目数/冲突) → 按类别勾选 + 二次确认 →
  *       apply → 失效受影响的前端查询 (后端已同步刷新引擎与数据源)。
  */
@@ -13,13 +13,17 @@ import type { ConfigBackupApplyResult, ConfigBackupInspect } from '@/lib/api'
 import { toast } from '@/components/Toast'
 import { Modal } from '@/components/Modal'
 import { QK } from '@/lib/queryKeys'
+import { downloadBlob } from '@/lib/resourceTransfer'
+import { notifyStrategyLibraryChanged, STRATEGY_LIBRARY_QUERY_KEYS } from '@/lib/strategyLibrary'
 
 /** 类别选项 — key 与后端 config_backup._CATEGORY_LABELS 一一对应 */
 export const CATEGORY_OPTIONS: { key: string; label: string; desc: string; sensitive?: boolean }[] = [
   { key: 'strategies',         label: '策略源码',       desc: '自定义 / AI / 组合策略' },
   { key: 'strategy_overrides', label: '策略调参',       desc: '参数覆盖' },
+  { key: 'strategy_pool',      label: '策略库与策略池', desc: '自定义分组、归档状态、加入时间与池顺序' },
   { key: 'custom_signals',     label: '自定义信号',     desc: '信号库中的自定义信号' },
   { key: 'custom_factors',     label: '自定义因子',     desc: '自定义与组合因子' },
+  { key: 'position_policies',  label: '仓位策略',       desc: '自定义仓位计算配置与源码' },
   { key: 'monitor_rules',      label: '监控规则',       desc: '监控中心规则' },
   { key: 'watchlist',          label: '自选股与分组',   desc: '自选列表与分组定义' },
   { key: 'lots',               label: '批量持仓',       desc: '批量交易持仓记录' },
@@ -31,7 +35,7 @@ export const CATEGORY_OPTIONS: { key: string; label: string; desc: string; sensi
   { key: 'ext_data',           label: '扩展数据集配置', desc: '不含数据本体与 Key' },
   { key: 'sound_packs',        label: '语音包',         desc: '自定义提示音' },
   { key: 'history',            label: '历史记录',       desc: '告警历史与助手会话' },
-  { key: 'preferences',        label: '偏好设置',       desc: '界面与通知偏好' },
+  { key: 'preferences',        label: '偏好设置',       desc: '界面、通知偏好与自定义图表指标' },
   { key: 'secrets',            label: '密钥（API Key）', desc: '当前生效的 AI / 数据源 / 扩展数据 Key 及通知密钥', sensitive: true },
   { key: 'auth',               label: '访问凭证',       desc: '访问密码与会话 — 导入后原密码在本机生效', sensitive: true },
 ]
@@ -44,6 +48,7 @@ const SCOPE_EXCLUDED = '行情数据、K 线缓存、回测矩阵和任务记录
 /** 导入成功后需要失效的查询 — 与备份类别覆盖的领域对应。 */
 export const INVALIDATE_KEYS: readonly (readonly unknown[])[] = [
   QK.preferences,
+  QK.chartIndicatorLibrary,
   QK.settings,
   QK.monitorRules,
   QK.customSignals,
@@ -54,6 +59,11 @@ export const INVALIDATE_KEYS: readonly (readonly unknown[])[] = [
   QK.lots,
   QK.paperAll,
   QK.soundPacks,
+  QK.definitions,
+  QK.factorColumns,
+  QK.resourceCatalog,
+  QK.positionPolicies,
+  ...STRATEGY_LIBRARY_QUERY_KEYS,
   ['alerts'],
   // 参数化键按前缀失效 (与 Screener/FactorEditor 的既有做法一致)
   ['screener-strategies'],
@@ -133,6 +143,11 @@ export function SettingsBackupPanel({ mode = 'all' }: { mode?: 'all' | 'export' 
   )
   const exportSecrets = exportSel.has('secrets') || exportSel.has('auth')
 
+  const exportM = useMutation({
+    mutationFn: () => api.configBackupExport([...exportSel]),
+    onSuccess: ({ blob, filename }) => downloadBlob(blob, filename),
+  })
+
   // ── 导入 ──
   const fileRef = useRef<HTMLInputElement>(null)
   const [file, setFile] = useState<File | null>(null)
@@ -171,6 +186,7 @@ export function SettingsBackupPanel({ mode = 'all' }: { mode?: 'all' | 'export' 
       const failed = r.categories.reduce((s, c) => s + c.failed.length, 0)
       toast(failed > 0 ? `导入完成: ${imported} 项成功, ${failed} 项失败` : `导入完成: ${imported} 项`, failed > 0 ? 'error' : 'success')
       INVALIDATE_KEYS.forEach((k) => qc.invalidateQueries({ queryKey: k }))
+      notifyStrategyLibraryChanged()
     },
     onError: () => setConfirming(false),
   })
@@ -196,21 +212,20 @@ export function SettingsBackupPanel({ mode = 'all' }: { mode?: 'all' | 'export' 
           title="导出配置备份"
           subtitle="打包所选用户配置；外部扩展安装文件需单独保留"
         >
-          <a
-            href={exportSel.size > 0 ? api.configBackupExportUrl([...exportSel]) : undefined}
-            download
-            aria-disabled={exportSel.size === 0}
-            onClick={(e) => { if (exportSel.size === 0) e.preventDefault() }}
-            className={`inline-flex items-center gap-1.5 rounded-btn px-3.5 py-1.5 text-xs font-medium transition-colors ${
-              exportSel.size > 0
-                ? 'bg-accent text-white hover:bg-accent/90'
-                : 'pointer-events-none bg-accent text-white opacity-40'
-            }`}
+          <button
+            type="button"
+            disabled={exportSel.size === 0 || exportM.isPending}
+            onClick={() => exportM.mutate()}
+            className="inline-flex items-center gap-1.5 rounded-btn bg-accent px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-accent/90 disabled:opacity-40"
           >
             <Download className="h-3.5 w-3.5" />
-            导出 .zip
-          </a>
+            {exportM.isPending ? '正在导出…' : '导出 .zip'}
+          </button>
         </CardHeader>
+
+        {exportM.isError && (
+          <p role="alert" className="mt-3 text-xs text-danger">{exportM.error.message || '导出备份失败'}</p>
+        )}
 
         {!exportSel.has('secrets') && (
           <p role="status" className="mt-2.5 text-xs leading-relaxed text-secondary">

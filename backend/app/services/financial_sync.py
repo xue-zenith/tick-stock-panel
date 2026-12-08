@@ -13,8 +13,8 @@ from pathlib import Path
 
 import polars as pl
 
+from app.data_providers.capability_set import Cap, CapabilitySet
 from app.services.fs_utils import atomic_write_parquet
-from app.tickflow.capabilities import Cap, CapabilitySet
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +35,7 @@ def _get_symbols(data_dir: Path) -> list[str]:
     if not inst_path.exists():
         return []
     try:
-        df = pl.read_parquet(inst_path, columns=["symbol"])
+        df = pl.read_parquet(inst_path, glob=False, columns=["symbol"])
         return df["symbol"].to_list()
     except Exception as e:  # noqa: BLE001
         logger.warning("读取 instruments 失败: %s", e)
@@ -318,7 +318,7 @@ def get_financial_df(data_dir: Path, table: str) -> pl.DataFrame:
     if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
         return cached[2]
     try:
-        df = pl.read_parquet(path)
+        df = pl.read_parquet(path, glob=False)
     except Exception as e:  # noqa: BLE001
         logger.warning("读取 financials/%s 失败: %s", table, e)
         return pl.DataFrame()

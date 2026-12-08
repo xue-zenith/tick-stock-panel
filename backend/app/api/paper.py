@@ -213,7 +213,7 @@ def overview(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
     ov = paper.overview(data_dir, account_id=acc_id)
     ov["fees"] = {k: acc[k] for k in ("commission_pct", "stamp_tax_pct", "slippage_bps")}
 
-    # 盘中实时估算: 从行情服务的当日 enriched 快照取 raw_close (软失败, 降级日线)
+    # 盘中实时估算: 从行情服务的当日 enriched 快照取 raw_close (缺标的回退最近收盘价, 软失败降级日线)
     qs = getattr(request.app.state, "quote_service", None)
     if qs is not None and acc.get("status") == "active":
         try:
@@ -275,7 +275,8 @@ def list_trades(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)
 @router.get("/positions")
 def list_positions(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
     data_dir = _data_dir(request)
-    ov = paper.overview(data_dir, account_id=_acc(request, account))
+    acc_id = _acc(request, account)
+    ov = paper.overview(data_dir, account_id=acc_id)
     return {"holdings": ov.get("holdings", []), "initialized": ov.get("initialized", False)}
 
 

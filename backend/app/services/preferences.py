@@ -31,10 +31,14 @@ def _path() -> Path:
     return p
 
 
+_SAVE_LOCK = threading.RLock()
+
+
 def _invalidate_cache() -> None:
     global _cache, _cache_sig
-    _cache = None
-    _cache_sig = None
+    with _SAVE_LOCK:
+        _cache = None
+        _cache_sig = None
 
 
 def data_source_stamp() -> tuple:
@@ -43,6 +47,9 @@ def data_source_stamp() -> tuple:
 
     data = load()
     data.pop("last_fetch_ms", None)
+    data.pop("chart_indicators", None)
+    data.pop("stock_preview_daily_bars", None)
+    data.pop("stock_info_bar_layout", None)
     result = [hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()]
     for name in ("secrets.json",):
         path = settings.data_dir / "user_data" / name
@@ -55,28 +62,30 @@ def data_source_stamp() -> tuple:
 
 
 def load() -> dict:
-    """读取 preferences.json (带 mtime 签名缓存)。返回深拷贝, 调用方可自由修改。"""
+    """读取 preferences.json (带 mtime 签名缓存)。返回深拷贝, 调用方可自由修改。
+
+    整段读盘纳入 _SAVE_LOCK: 既消除 _cache 读写 TOCTOU, 也防止 Windows 下并发
+    save() 的 os.replace 因读句柄未关闭触发 PermissionError (WinError 5/32)。
+    """
     global _cache, _cache_sig
-    p = _path()
-    try:
-        sig = (p.stat().st_mtime_ns, p.stat().st_size)
-    except OSError:
-        return {}
-    if _cache is not None and sig == _cache_sig:
-        return copy.deepcopy(_cache)
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    except Exception as e:  # noqa: BLE001
-        logger.warning("preferences.json malformed: %s", e)
-        return {}
-    _cache = data
-    _cache_sig = sig
-    return copy.deepcopy(_cache)
-
-
-_SAVE_LOCK = threading.RLock()
+    with _SAVE_LOCK:
+        p = _path()
+        try:
+            sig = (p.stat().st_mtime_ns, p.stat().st_size)
+        except OSError:
+            return {}
+        if _cache is not None and sig == _cache_sig:
+            return copy.deepcopy(_cache)
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except Exception as e:  # noqa: BLE001
+            logger.warning("preferences.json malformed: %s", e)
+            return {}
+        _cache = data
+        _cache_sig = sig
+        return copy.deepcopy(data)
 
 
 @contextmanager
@@ -106,6 +115,62 @@ def get_realtime_quotes_enabled() -> bool:
     return load().get("realtime_quotes_enabled", False)
 
 
+# ── 集合竞价策略评估窗口 ──────────────────────────────
+# 竞价策略要在开盘前出结果 (默认 9:26 左右), 才能在 9:30 前留出决策时间。
+# 窗口必须晚于数据源的定型时刻: 9:25 撮合后逐股结果还要刷新 30~45s, TSP-Hub
+# 的定型盘约 9:25:40~9:26:10 落盘, 本地增量拉取再等一个轮询周期。数据源行为
+# 会变 (2026-11 之前 9:24 就有数据, 之后要到 9:25), 故做成可配置而非写死。
+_AUCTION_WINDOW_DEFAULT_START = "09:25:30"
+_AUCTION_WINDOW_DEFAULT_END = "09:30:00"
+
+
+def _norm_clock(value, default: str) -> str:
+    """"HH:MM" / "HH:MM:SS" 归一为 "HH:MM:SS"; 非法值回退默认 (fail-safe)。"""
+    text = str(value or "").strip()
+    parts = text.split(":")
+    if len(parts) not in (2, 3):
+        return default
+    try:
+        hh, mm = int(parts[0]), int(parts[1])
+        ss = int(parts[2]) if len(parts) == 3 else 0
+    except ValueError:
+        return default
+    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+        return default
+    return f"{hh:02d}:{mm:02d}:{ss:02d}"
+
+
+def get_auction_strategy_window() -> tuple[bool, str, str]:
+    """竞价策略评估窗口 (enabled, start, end)。默认 09:25:30~09:30:00 开启。
+
+    窗口内只评估 type=strategy 规则: 竞价策略读的是 9:25 撮合定型盘 (口径正确),
+    而价格/信号/板块类规则仍锁连续竞价时段, 避免用竞价指示价误触发。
+    """
+    data = load()
+    enabled = bool(data.get("auction_strategy_window_enabled", True))
+    start = _norm_clock(data.get("auction_strategy_window_start"), _AUCTION_WINDOW_DEFAULT_START)
+    end = _norm_clock(data.get("auction_strategy_window_end"), _AUCTION_WINDOW_DEFAULT_END)
+    return enabled, start, end
+
+
+def set_auction_strategy_window(
+    *, enabled: bool | None = None, start: str | None = None, end: str | None = None,
+) -> tuple[bool, str, str]:
+    """保存竞价策略评估窗口。只更新传入的字段, 其余保持原值。"""
+    updates: dict = {}
+    if enabled is not None:
+        updates["auction_strategy_window_enabled"] = bool(enabled)
+    if start is not None:
+        updates["auction_strategy_window_start"] = _norm_clock(
+            start, _AUCTION_WINDOW_DEFAULT_START)
+    if end is not None:
+        updates["auction_strategy_window_end"] = _norm_clock(
+            end, _AUCTION_WINDOW_DEFAULT_END)
+    if updates:
+        save(updates)
+    return get_auction_strategy_window()
+
+
 def get_watchlist_groups_in_nav() -> bool:
     """自选分组是否显示在侧边栏（可展开二级子菜单）。默认 False。"""
     return load().get("watchlist_groups_in_nav", False)
@@ -127,6 +192,18 @@ def set_realtime_quote_interval(interval: float) -> float:
 
 def get_minute_sync_enabled() -> bool:
     return load().get("minute_sync_enabled", False)
+
+
+STOCK_PREVIEW_DAILY_BARS_MAX = 2**53 - 1  # JavaScript 安全整数上限
+
+
+def valid_stock_preview_daily_bars(value: object) -> bool:
+    return type(value) is int and 1 <= value <= STOCK_PREVIEW_DAILY_BARS_MAX
+
+
+def get_stock_preview_daily_bars() -> int:
+    value = load().get("stock_preview_daily_bars")
+    return value if valid_stock_preview_daily_bars(value) else 60
 
 
 def get_minute_intraday_refresh() -> bool:
@@ -385,20 +462,30 @@ def _validated_provider(raw: str, pref_key: str) -> str:
     return "tickflow"
 
 
+def configured_daily_data_provider() -> str:
+    """Return the explicit selection before the legacy availability fallback."""
+    return str(load().get("daily_data_provider", "tickflow") or "tickflow").lower()
+
+
 def get_daily_data_provider() -> str:
-    provider = str(load().get("daily_data_provider", "tickflow") or "tickflow").lower()
-    return _validated_provider(provider, "daily_data_provider")
+    return _validated_provider(configured_daily_data_provider(), "daily_data_provider")
 
 
 def get_adj_factor_provider() -> str:
     # 「跟随日K」(same_as_daily) 特殊值已下线: 存量配置里的旧值按非法值回退 tickflow
-    provider = str(load().get("adj_factor_provider", "tickflow") or "tickflow").lower()
-    return _validated_provider(provider, "adj_factor_provider")
+    return _validated_provider(configured_adj_factor_provider(), "adj_factor_provider")
+
+
+def configured_adj_factor_provider() -> str:
+    return str(load().get("adj_factor_provider", "tickflow") or "tickflow").lower()
+
+
+def configured_minute_data_provider() -> str:
+    return str(load().get("minute_data_provider", "tickflow") or "tickflow").lower()
 
 
 def get_minute_data_provider() -> str:
-    provider = str(load().get("minute_data_provider", "tickflow") or "tickflow").lower()
-    return _validated_provider(provider, "minute_data_provider")
+    return _validated_provider(configured_minute_data_provider(), "minute_data_provider")
 
 
 def get_full_minute_data_provider() -> str:
@@ -1032,6 +1119,23 @@ def set_system_notify_enabled(enabled: bool) -> bool:
     return bool(enabled)
 
 
+def get_paper_webhook_enabled() -> bool:
+    """模拟盘成交推送开关 — 默认关闭, 需要时在设置页显式打开。
+
+    模拟盘成交走独立通道 (不经监控规则的 webhook_channels 勾选)。默认关闭:
+    配了 Webhook 地址是为了收策略告警, 自动跟单的成交/下单是高频事件, 默认就
+    推会把告警刷没。偏好文件里没有这个键 (新装/重置) 时也按关闭处理, 避免
+    换机器部署后模拟盘推送又回来。
+    """
+    return bool(load().get("paper_webhook_enabled", False))
+
+
+def set_paper_webhook_enabled(enabled: bool) -> bool:
+    """保存模拟盘成交推送开关。"""
+    save({"paper_webhook_enabled": bool(enabled)})
+    return bool(enabled)
+
+
 def get_feishu_webhook_url() -> str:
     """飞书自定义机器人 Webhook 地址 — 全局共用一处, 所有启用推送的规则都推到这一个群。"""
     return load().get("feishu_webhook_url", "")
@@ -1321,6 +1425,36 @@ def get_nav_order() -> list[str]:
     return load().get("nav_order", [])
 
 
+def get_nav_layout() -> dict | None:
+    from app.services.nav_layout import validate_nav_layout
+
+    raw = load().get("nav_layout")
+    if raw is None:
+        return None
+    try:
+        return validate_nav_layout(raw)
+    except ValueError:
+        return None
+
+
+def set_nav_layout(value: dict | None, hidden: list[str] | None = None) -> dict | None:
+    from app.services.nav_layout import flat_nav_order, validate_nav_layout
+
+    cleaned = validate_nav_layout(value) if value is not None else None
+    with mutation():
+        raw = load().get("nav_layout")
+        if isinstance(raw, dict) and raw.get("v", 1) != 1:
+            raise ValueError("导航布局由更高版本创建，请升级后再修改")
+        updates: dict = {"nav_layout": cleaned}
+        if cleaned is not None:
+            # 平铺副本供旧版本回退，归属和顺序始终在同一次原子写入中更新。
+            updates["nav_order"] = flat_nav_order(cleaned)
+        if hidden is not None:
+            updates["nav_hidden"] = list(dict.fromkeys(x for x in hidden if x != "/"))
+        save(updates)
+    return cleaned
+
+
 def set_nav_order(order: list[str]) -> list[str]:
     """保存左侧菜单排序。"""
     save({"nav_order": order})
@@ -1469,6 +1603,7 @@ _UI_PREFS_KEYS = (
     "settings_nav_collapsed",
     "bt_strategy_list_maxh",
     "nav_state",
+    "nav_groups",
     # AI 助手悬浮球显隐 (assistant.fab.enabled 的后端副本) — 同样受端口漂移影响
     "assistant_fab_enabled",
     # JSON 文本沿用标量契约，保存统一策略池的 ID 顺序与显式空选择。

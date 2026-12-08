@@ -16,8 +16,8 @@ from pathlib import Path
 
 import polars as pl
 
-from app.parquet import scan_enriched_parquet
-from app.tickflow.repository import KlineRepository
+from app.parquet import parquet_glob, scan_enriched_parquet
+from app.repository import KlineRepository
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +33,7 @@ def enriched_history_days(data_dir, asset_type: str = "stock", as_of: date | Non
     按 date=* 分区目录名计数 (目录列举 O(天数)), 不读 parquet 内容 —
     只做数据充足性提示, 不进入指标计算路径。
     """
-    from app.tickflow.repository import enriched_dirname
+    from app.repository import enriched_dirname
 
     root = Path(data_dir) / enriched_dirname(asset_type)
     if not root.exists():
@@ -53,6 +53,32 @@ _HISTORY_CACHE_TTL = 120.0  # 秒
 _PRIOR_PARTITION_SCAN = 10
 
 
+def _join_instruments(df: pl.DataFrame, instruments: pl.DataFrame) -> pl.DataFrame:
+    if instruments.is_empty():
+        return df
+    if "name" not in df.columns:
+        columns = [c for c in ["symbol", "name", "total_shares", "float_shares"] if c in instruments.columns]
+        return df.join(instruments.select(columns), on="symbol", how="left")
+    if "name" not in instruments.columns:
+        return df
+    missing = pl.col("name").is_null() | (pl.col("name").cast(pl.Utf8).str.strip_chars() == "")
+    if not df.select(missing.any()).item():
+        return df
+    # 实时/历史缓存可能已有 name 列却只有部分名称，按行补齐且保持缓存本身不变。
+    return (
+        df.join(
+            instruments.select("symbol", pl.col("name").alias("_instrument_name")),
+            on="symbol", how="left", maintain_order="left",
+        )
+        .with_columns(
+            pl.when(missing).then(
+                pl.col("_instrument_name").cast(pl.Utf8).str.strip_chars().replace("", None)
+            ).otherwise(pl.col("name")).alias("name")
+        )
+        .drop("_instrument_name")
+    )
+
+
 @dataclass
 class ScreenerResult:
     as_of: date
@@ -66,7 +92,7 @@ class ScreenerService:
     def __init__(self, repo: KlineRepository, asset_type: str = "stock") -> None:
         self.repo = repo
         self.asset_type = asset_type
-        from app.tickflow.repository import enriched_dirname
+        from app.repository import enriched_dirname
         self._enriched_dirname = enriched_dirname(asset_type)
 
     @staticmethod
@@ -99,14 +125,7 @@ class ScreenerService:
         # 优先使用 repo 最新日缓存
         cache, cache_date = self.repo.get_enriched_latest_asset(self.asset_type)
         if cache is not None and not cache.is_empty() and cache_date == target_date:
-            df = cache
-            # JOIN instruments
-            df_i = self.repo.get_instruments_asset(self.asset_type)
-            if not df_i.is_empty():
-                inst_cols = [c for c in ["symbol", "name", "total_shares", "float_shares"] if c in df_i.columns]
-                if "name" not in df.columns:
-                    df = df.join(df_i.select(inst_cols), on="symbol", how="left")
-            return df
+            return _join_instruments(cache, self.repo.get_instruments_asset(self.asset_type))
 
         # 尝试从 repo 级预计算历史缓存中提取目标日期 (仅 stock: 该缓存为股票专用)
         if self.asset_type == "stock":
@@ -115,13 +134,7 @@ class ScreenerService:
                 df = cached_hist.filter(pl.col("date") == target_date)
                 if not df.is_empty():
                     logger.debug("_load_enriched_for_date: repo history cache for %s", target_date)
-                    # JOIN instruments
-                    df_i = self.repo.get_instruments_asset(self.asset_type)
-                    if not df_i.is_empty():
-                        inst_cols = [c for c in ["symbol", "name", "total_shares", "float_shares"] if c in df_i.columns]
-                        if "name" not in df.columns:
-                            df = df.join(df_i.select(inst_cols), on="symbol", how="left")
-                    return df
+                    return _join_instruments(df, self.repo.get_instruments_asset(self.asset_type))
 
         # 历史日期: 从 parquet 读取 14 列, 即时计算指标 (慢路径)
         enriched_dir = self.repo.store.data_dir / self._enriched_dirname
@@ -132,7 +145,7 @@ class ScreenerService:
             return pl.DataFrame()
 
         try:
-            df = pl.read_parquet(target_parquet)
+            df = pl.read_parquet(target_parquet, glob=False)
         except Exception as e:  # noqa: BLE001
             logger.warning("load_enriched_for_date failed: %s", e)
             return pl.DataFrame()
@@ -163,7 +176,7 @@ class ScreenerService:
             if not target_parquet.exists():
                 continue
             try:
-                lf = pl.scan_parquet(target_parquet)
+                lf = pl.scan_parquet(target_parquet, glob=False)
                 cols = lf.collect_schema().names()
             except Exception as e:  # noqa: BLE001
                 logger.warning("load_prior_consecutive scan failed for %s: %s", candidate, e)
@@ -221,14 +234,15 @@ class ScreenerService:
         # 加载 warmup 历史 (目标日期前 ~120 天)
         enriched_dir = self.repo.store.data_dir / self._enriched_dirname
         start = target_date - timedelta(days=150)
-        # turnover_rate 是 enriched 存储列, 必须随行透传: 否则即时计算后该列
-        # 丢失, 自定义 SQL 用它做条件会 Binder Error 被吞成空结果 (#187)
+        # 换手率/连板是 enriched 存储列, 必须随行透传: 否则即时计算后该列
+        # 丢失, 自定义 SQL 用它做条件会 Binder Error 被吞成空结果 (#187/#622)
         read_cols = ["symbol", "date", "open", "high", "low", "close", "volume",
-                     "amount", "raw_close", "raw_high", "raw_low", "turnover_rate"]
+                     "amount", "raw_close", "raw_high", "raw_low", "turnover_rate",
+                     "consecutive_limit_ups", "consecutive_limit_downs"]
 
         try:
             lf = (
-                scan_enriched_parquet(str(enriched_dir / "**" / "*.parquet"))
+                scan_enriched_parquet(parquet_glob(enriched_dir))
                 .filter(
                     (pl.col("date") >= start)
                     & (pl.col("date") <= target_date)
@@ -262,13 +276,7 @@ class ScreenerService:
         # 只保留目标日期
         df_result = df_full.filter(pl.col("date") == target_date)
 
-        # JOIN instruments (name, total_shares, float_shares)
-        if not instruments.is_empty():
-            inst_cols = [c for c in ["symbol", "name", "total_shares", "float_shares"] if c in instruments.columns]
-            if "name" not in df_result.columns:
-                df_result = df_result.join(instruments.select(inst_cols), on="symbol", how="left")
-
-        return df_result
+        return _join_instruments(df_result, instruments)
 
     def _load_enriched_history(self, target_date: date, lookback_days: int) -> pl.DataFrame:
         """读取目标日期之前的基础行情数据, 供历史窗口策略使用。
@@ -317,13 +325,14 @@ class ScreenerService:
         start = target_date - timedelta(days=min((lookback_days + warmup) * 2, 180))
 
         enriched_dir = self.repo.store.data_dir / self._enriched_dirname
-        # 同 _compute_enriched_full: turnover_rate 存储列随行透传 (#187)
+        # 同 _compute_enriched_full: 换手率/连板存储列随行透传 (#187/#622)
         read_cols = ["symbol", "date", "open", "high", "low", "close", "volume",
-                     "amount", "raw_close", "raw_high", "raw_low", "turnover_rate"]
+                     "amount", "raw_close", "raw_high", "raw_low", "turnover_rate",
+                     "consecutive_limit_ups", "consecutive_limit_downs"]
 
         try:
             lf = (
-                scan_enriched_parquet(str(enriched_dir / "**" / "*.parquet"))
+                scan_enriched_parquet(parquet_glob(enriched_dir))
                 .filter((pl.col("date") >= start) & (pl.col("date") <= target_date))
                 .sort(["symbol", "date"])
             )
@@ -515,12 +524,7 @@ class ScreenerService:
         )
 
     def _load_minute_history(self, as_of: date, current: pl.DataFrame | None) -> pl.DataFrame:
-        """分钟策略数据源: 优先 as_of 当日分钟分区, 缺失时回退全市场最近分区。
-
-        只按日期直读单个分区文件 (get_minute_by_dates), 与全量 glob 扫描解耦,
-        内存只随当日分区大小 (~67万行) 走。标的池限定为 enriched 快照 universe;
-        分区与快照的日期差是允许的 (分钟分区可能比 enriched 更新, 行自带时间戳)。
-        """
+        """只读取策略日的分钟分区，与当日标的池和日线条件对齐。"""
         if self.asset_type != "stock":
             raise ValueError("分钟策略当前仅支持 A 股")
         symbols: list[str] = []
@@ -530,13 +534,7 @@ class ScreenerService:
             return pl.DataFrame()
         df = self.repo.get_minute_by_dates(symbols, [as_of])
         if df.is_empty():
-            fallback = self.repo.latest_minute_date_global()
-            if fallback is None:
-                raise ValueError(
-                    "无分钟K数据 — 请先在 数据→分钟K 完成同步, 或开启盘中增量刷新"
-                )
-            if fallback != as_of:
-                df = self.repo.get_minute_by_dates(symbols, [fallback])
+            raise ValueError(f"{as_of} 暂无分钟K数据，请在「数据 → 分钟K」中同步该交易日")
         return df
 
     def latest_date(self) -> date | None:

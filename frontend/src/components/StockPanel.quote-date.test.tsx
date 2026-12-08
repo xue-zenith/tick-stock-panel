@@ -4,23 +4,32 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { StockPanel } from './StockPanel'
 
-const data = vi.hoisted(() => ({ rows: [{ date: '2026-11-05', close: 10, open: 10, high: 10, low: 10 }] }))
-vi.mock('@tanstack/react-query', () => ({ useQuery: () => ({ data, isSuccess: true }), useQueryClient: () => ({}) }))
+const data = vi.hoisted(() => ({ rows: [{ date: '2026-11-05', close: 10, open: 10, high: 10, low: 10 }], isLoading: false, isSuccess: true }))
+vi.mock('@tanstack/react-query', () => ({ useQuery: () => ({ data: data.rows.length ? data : undefined, isLoading: data.isLoading, isPending: data.isLoading, isSuccess: data.isSuccess }), useQueryClient: () => ({}) }))
 vi.mock('@/lib/useQuoteSubscription', () => ({ useQuoteSubscription: () => {} }))
-vi.mock('@/lib/useSharedQueries', () => ({ useCapabilities: () => ({}) }))
-vi.mock('@/lib/useFinancials', () => ({ useFinancialMetrics: () => ({}), financialMetricsQueryOptions: () => ({}) }))
-vi.mock('./StockInfoBar', () => ({ StockInfoBar: () => null }))
+vi.mock('@/lib/useSharedQueries', () => ({ useCapabilities: () => ({ data: { capabilities: { financial: {} } } }), usePreferences: () => ({}) }))
+vi.mock('@/lib/useFinancials', () => ({
+  useFinancialMetrics: () => ({}), financialMetricsQueryOptions: () => ({}),
+  useFinancialShares: () => ({ data: { data: [
+    { period_end: '2026-09-30', announce_date: '2026-11-06', total_shares: 300 },
+    { period_end: '2026-03-31', announce_date: '2026-04-16', total_shares: 100 },
+    { period_end: '2026-06-30', announce_date: '2026-08-16', total_shares: 200 },
+  ] } }),
+}))
+vi.mock('./StockInfoBar', () => ({ StockInfoBar: ({ stockInfo }: { stockInfo?: { total_shares?: number } }) => <span data-quote data-shares={stockInfo?.total_shares} /> }))
 vi.mock('./StockDailyKChart', () => ({
   getDefaultRange: () => ({ start: '2026-05-06', end: '2026-11-06' }),
   toOHLC: (rows: unknown) => rows,
-  StockDailyKChart: ({ onDateClick }: any) => <button data-history onClick={() => onDateClick('2026-11-05')}>查看历史</button>,
+  StockDailyKChart: ({ onDateClick, height, alignedLayout }: any) => <button data-history data-height={height} data-aligned={alignedLayout} onClick={() => onDateClick('2026-11-05')}>查看历史</button>,
 }))
-vi.mock('./StockIntradayChart', () => ({ StockIntradayChart: ({ date, prevClose }: { date: string; prevClose?: number }) => <output data-prev-close={prevClose}>{date}</output> }))
+vi.mock('./StockIntradayChart', () => ({ StockIntradayChart: ({ date, prevClose, height, alignedLayout }: { date: string; prevClose?: number; height?: number; alignedLayout?: boolean }) => <output data-prev-close={prevClose} data-height={height} data-aligned={alignedLayout}>{date}</output> }))
 let root: Root
 let host: HTMLDivElement
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   data.rows = [{ date: '2026-11-05', close: 10, open: 10, high: 10, low: 10 }]
+  data.isLoading = false
+  data.isSuccess = true
   host = document.createElement('div'); root = createRoot(host)
 })
 afterEach(async () => { await act(async () => root.unmount()) })
@@ -32,6 +41,31 @@ it('an automatically selected yesterday follows the newly published today', asyn
   data.rows = [...data.rows, { ...data.rows[0], date: '2026-11-06' }]
   await render()
   expect(host.querySelector('output')?.textContent).toBe('2026-11-06')
+})
+
+it('uses the last disclosed share count and keeps a missing strategy session selected', async () => {
+  const day = '2026-11-05'
+  const range = { start: '2026-10-01', end: day }
+  await render('600000.SH', { strategyDate: day, dateRange: range })
+  expect(host.querySelector('[data-shares]')?.getAttribute('data-shares')).toBe('200')
+  data.rows = [{ ...data.rows[0], date: '2026-11-04' }]
+  await render('600000.SH', { strategyDate: day, dateRange: range })
+  expect(host.textContent).toContain(day + ' 暂无日 K 行情')
+  expect(host.querySelector('output')?.textContent).toBe(day)
+})
+
+it('keeps intraday at the strategy date when later candles arrive and reports a missing strategy candle', async () => {
+  const day = '2026-11-05'
+  const props = { strategyDate: day, dateRange: { start: '2026-10-01', end: '2026-11-10' } }
+  data.rows = ['2026-11-04', day, '2026-11-09'].map((date, i) => ({ ...data.rows[0], date, close: 10 + i }))
+  await render('600000.SH', props)
+  expect(host.querySelector('output')?.textContent).toBe(day)
+  expect(host.querySelector('output')?.getAttribute('data-prev-close')).toBe('10')
+  data.rows = data.rows.filter(row => row.date !== day)
+  await render('000001.SZ', props)
+  expect(host.textContent).toContain(day + ' 暂无日 K 行情')
+  expect(host.querySelector('[data-quote]')).not.toBeNull()
+  expect(host.querySelector('output')?.textContent).toBe(day)
 })
 
 it('explicit history selection survives a live update, then resets on symbol change', async () => {
@@ -65,4 +99,22 @@ it('a controlled intraday close leaves visibility to the caller so the pane can 
   expect(host.querySelector('output')).toBeNull()
   await render('600000.SH', { selectedDate: '2026-11-05', onIntradayClose, showIntraday: true })
   expect(host.querySelector('output')?.textContent).toBe('2026-11-05')
+})
+
+it('shares the custom chart base height and releases alignment when the minute column closes', async () => {
+  await render('A', { renderer: 'lightweight', customIndicators: true, height: 420 })
+  expect(host.querySelector('output')?.getAttribute('data-height')).toBe('420')
+  expect(host.querySelector('[data-history]')?.getAttribute('data-aligned')).toBe('true')
+  expect(host.querySelector('output')?.getAttribute('data-aligned')).toBe('true')
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="收起分时图"]')!.click())
+  expect(host.querySelector('[data-history]')?.getAttribute('data-aligned')).toBe('false')
+})
+
+it('keeps paired chart alignment reserved while daily data is loading for a switched stock', async () => {
+  data.rows = []
+  data.isLoading = true
+  data.isSuccess = false
+  await render('600519.SH', { renderer: 'lightweight', customIndicators: true, height: 420 })
+  expect(host.querySelector('[data-history]')?.getAttribute('data-aligned')).toBe('true')
+  expect(host.textContent).toContain('分时加载中…')
 })

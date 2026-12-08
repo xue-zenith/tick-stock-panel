@@ -18,15 +18,16 @@ import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
 import polars as pl
 
 from app.config import settings
-from app.tickflow.capabilities import Cap, CapabilitySet
+from app.data_providers.capability_set import Cap, CapabilitySet
+from app.data_providers.rate_limits import chunked, resolve_limit
 from app.tickflow.client import get_client
-from app.tickflow.rate_limits import chunked, resolve_limit
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,17 @@ _REVISION = 0
 def revision() -> int:
     """自选/分组数据版本号, 每次写操作递增。"""
     return _REVISION
+
+
+@contextmanager
+def external_write():
+    """备份恢复与常规编辑共用写锁；替换成功后通知监控重新读取。"""
+    global _REVISION
+    with _LOCK:
+        yield
+        _REVISION += 1
+
+
 _MAX_GROUP_NAME_LENGTH = 24
 DEFAULT_GROUP_COLOR = "sky"
 GROUP_COLORS = frozenset({
@@ -83,7 +95,7 @@ def _read_entries() -> pl.DataFrame:
     p = _path()
     if not p.exists():
         return _empty_entries()
-    df = pl.read_parquet(p)
+    df = pl.read_parquet(p, glob=False)
     # 旧 schema 兼容: 单值 group_id → group_ids=[gid]; 两列都缺 → 空列表
     if "group_ids" not in df.columns:
         old = df["group_id"].to_list() if "group_id" in df.columns else [None] * df.height
@@ -105,7 +117,7 @@ def _write_entries(df: pl.DataFrame) -> None:
     # 首次从旧 schema 迁移到 group_ids 前, 备份原文件(一次性)
     if p.exists():
         try:
-            if "group_ids" not in pl.read_parquet_schema(p).names():
+            if "group_ids" not in pl.scan_parquet(p, glob=False).collect_schema().names():
                 shutil.copy(p, p.with_suffix(p.suffix + ".bak"))
         except OSError as e:
             logger.warning("watchlist backup before migration failed: %s", e)
@@ -356,6 +368,50 @@ def add_to_group(symbol: str, group_id: str) -> list[dict]:
         out = pl.DataFrame(rows, schema=_ENTRY_SCHEMA)
         _write_entries(out)
         return out.to_dicts()
+
+
+def transfer_members(
+    source_group_id: str, target_group_id: str, symbols: list[str], action: str,
+) -> tuple[list[dict], int]:
+    """一次保存整批成员关系；过期的来源或选择不产生部分写入。"""
+    wanted = set(symbols)
+    if not wanted or action not in {"move", "copy"}:
+        raise ValueError("请选择自选标的及有效的分组操作")
+    if source_group_id == target_group_id:
+        raise ValueError("请选择其他目标分组")
+    if source_group_id == "all" and action != "copy":
+        raise ValueError("请先选中要移出的分组")
+    if source_group_id == "ungrouped" and action != "move":
+        raise ValueError("未分组标的请选择移动到目标分组")
+
+    with _LOCK:
+        groups = _read_groups()
+        _validate_group_id(target_group_id, groups)
+        if source_group_id not in {"all", "ungrouped"}:
+            _validate_group_id(source_group_id, groups)
+        rows = _read_entries().to_dicts()
+        selected = [row for row in rows if row["symbol"] in wanted]
+        if len(selected) != len(wanted):
+            raise ValueError("所选标的已不在自选中，请刷新后重试")
+        changed = 0
+        for row in selected:
+            previous = row["group_ids"] or []
+            in_source = (
+                source_group_id == "all"
+                or (source_group_id == "ungrouped" and not previous)
+                or source_group_id in previous
+            )
+            if not in_source:
+                raise ValueError("分组成员已变化，请刷新后重新选择")
+            members = [g for g in previous if action != "move" or g != source_group_id]
+            if target_group_id not in members:
+                members.append(target_group_id)
+            if members != previous:
+                row["group_ids"] = members
+                changed += 1
+        if changed:
+            _write_entries(pl.DataFrame(rows, schema=_ENTRY_SCHEMA))
+        return rows, changed
 
 
 def remove_from_group(symbol: str, group_id: str) -> list[dict]:

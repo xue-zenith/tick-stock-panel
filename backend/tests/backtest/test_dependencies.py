@@ -33,7 +33,7 @@ def _strategy(**overrides) -> StrategyDef:
 @pytest.fixture(autouse=True)
 def _migrated_signal_definitions(monkeypatch):
     """注入迁移自内置的信号定义 (信号列定义驱动, 不依赖运行目录)。"""
-    from tests.signal_seeds import install_pipeline_caches
+    from signal_seeds import install_pipeline_caches
     install_pipeline_caches(monkeypatch)
 
 

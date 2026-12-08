@@ -1,6 +1,7 @@
 import type { QueryClient } from '@tanstack/react-query'
 import { api, type MinuteKlineRow } from '@/lib/api'
 import { getMinuteBatchChunkSize } from '@/lib/klineBatchLimits'
+import { cnToday } from './kline'
 import { QK } from '@/lib/queryKeys'
 
 // 分钟批量分时的增量轮询助手:
@@ -55,14 +56,16 @@ function sinceBySymbol(data: MinuteBatchData, symbols: string[]): (sym: string) 
   return (sym: string) => lastOf.get(sym)
 }
 
+export function mergeMinuteRows(base: MinuteKlineRow[], patch: MinuteKlineRow[]): MinuteKlineRow[] {
+  const byTs = new Map(base.map(row => [row.datetime, row]))
+  for (const row of patch) byTs.set(row.datetime, row)
+  return Array.from(byTs.values()).sort((a, b) => (a.datetime < b.datetime ? -1 : a.datetime > b.datetime ? 1 : 0))
+}
+
 export function mergeInto(base: MinuteBatchData, patch: MinuteBatchData): MinuteBatchData {
   const merged: MinuteBatchData = { ...base }
   for (const [sym, rows] of Object.entries(patch)) {
-    const cache = merged[sym] ?? []
-    const byTs = new Map(cache.map(r => [r.datetime, r]))
-    for (const r of rows) byTs.set(r.datetime, r)   // 新值覆盖 (动态K定版)
-    merged[sym] = Array.from(byTs.values())
-      .sort((a, b) => (a.datetime < b.datetime ? -1 : a.datetime > b.datetime ? 1 : 0))
+    merged[sym] = mergeMinuteRows(merged[sym] ?? [], rows)
   }
   return merged
 }
@@ -111,12 +114,20 @@ export async function fetchMinuteBatchIncremental(
   qc: QueryClient,
   symbols: string[],
   preferLocal?: boolean,
+  date?: string,
 ): Promise<{ data: MinuteBatchData }> {
-  const cacheKey = QK.minuteBatch()
+  const cacheKey = QK.minuteBatch(date)
   const prev = qc.getQueryData<{ data: MinuteBatchData }>(cacheKey)?.data
-  let data: MinuteBatchData = prev ?? {}
+  let data: MinuteBatchData = { ...prev }
+  const historical = date && date < cnToday()
   const sinceOf = sinceBySymbol(data, symbols)
   for (const part of chunk(symbols, getMinuteBatchChunkSize())) {
+    // 历史日手动刷新时整段替换，能读到补齐的早盘，也能清掉已失效的旧行。
+    if (historical) {
+      const resp = await api.klineMinuteBatch(part, date, preferLocal, undefined)
+      for (const sym of part) data[sym] = (resp.data[sym] ?? []).filter(row => row.datetime.slice(0, 10) === date)
+      continue
+    }
     // 按 since 分组: 端点单请求只收一个 since, 而块的 symbols 可能混合
     // 「已缓存(有 since)」与「新增(无 since)」。混发会把新 symbol 裁成 1 根。
     const groups = new Map<string | undefined, string[]>()
@@ -127,7 +138,7 @@ export async function fetchMinuteBatchIncremental(
       else groups.set(s, [sym])
     }
     for (const [since, group] of groups) {
-      const resp = await api.klineMinuteBatch(group, undefined, preferLocal, since)
+      const resp = await api.klineMinuteBatch(group, date, preferLocal, since)
       data = mergeInto(data, resp.data ?? {})
     }
   }

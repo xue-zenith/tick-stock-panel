@@ -7,10 +7,19 @@ local provider preference or cache can change the test path and may be mutated.
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 from pathlib import Path
 
 import pytest
+
+# 测试目录本身进入 sys.path: 契约种子/迁移助手 (signal_seeds 等) 与跨文件
+# 复用的测试模块以兄弟模块导入 (与 upstream 测试布局一致, 无 tests 包)。
+# 只挂 tests/conftest.py 一次即可覆盖全部子目录的收集范围。
+_TESTS_DIR = Path(__file__).resolve().parent
+for _p in (str(_TESTS_DIR), str(_TESTS_DIR / "backtest")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 _TEST_DATA_DIR = Path(tempfile.mkdtemp(prefix="tick-stock-panel-pytest-"))
 

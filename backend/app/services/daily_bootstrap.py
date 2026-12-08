@@ -8,6 +8,7 @@ import polars as pl
 
 from app.indicators.pipeline import compute_enriched
 from app.market_time import CN_TZ
+from app.parquet import parquet_glob
 from app.services import kline_sync
 from app.services.data_integrity import invalid_daily_rows
 from app.services.heavy_job_limiter import HeavyJobLimitTimeoutError, shared_heavy_job_limiter
@@ -41,7 +42,8 @@ def ensure_history(repo, capset, symbol: str, asset_type: str, start: date, end:
 
 def _ensure_history(repo, capset, symbol: str, asset_type: str, start: date, end: date, source: tuple) -> pl.DataFrame:
     """先读本地；缺数才取源，完整取数且校验成功后写入原有资产目录。"""
-    local = repo.get_daily_asset(asset_type, symbol, start, end)
+    # 补齐持有普通任务额度，两次本地读取都只叠加已有快照，避免触发独占的全市场刷新。
+    local = repo.get_daily_asset(asset_type, symbol, start, end, refresh_latest=False)
     if not local.is_empty():
         repo.remember_prepared_daily(asset_type, local)
         return local
@@ -60,7 +62,7 @@ def _ensure_history(repo, capset, symbol: str, asset_type: str, start: date, end
     if raw.is_empty():
         return raw
     # 网络请求期间实时行情或其他同步可能已补上该标的，优先复用最新本地结果。
-    current = repo.get_daily_asset(asset_type, symbol, start, end)
+    current = repo.get_daily_asset(asset_type, symbol, start, end, refresh_latest=False)
     if not current.is_empty():
         repo.remember_prepared_daily(asset_type, current)
         return current
@@ -78,9 +80,9 @@ def _ensure_history(repo, capset, symbol: str, asset_type: str, start: date, end
     daily_table = {"stock": "kline_daily", "etf": "kline_etf_daily", "index": "kline_index_daily"}[asset_type]
     enriched_table = {"stock": "kline_enriched", "etf": "kline_etf_enriched", "index": "kline_index_enriched"}[asset_type]
     enriched_folder = "kline_daily_enriched" if asset_type == "stock" else enriched_table
-    root = repo.store.data_dir.as_posix()
-    repo.refresh_view(daily_table, f"{root}/{daily_table}/**/*.parquet")
-    repo.refresh_view(enriched_table, f"{root}/{enriched_folder}/**/*.parquet")
+    root = repo.store.data_dir
+    repo.refresh_view(daily_table, parquet_glob(root / daily_table))
+    repo.refresh_view(enriched_table, parquet_glob(root / enriched_folder))
     repo.remember_prepared_daily(asset_type, enriched)
     return enriched
 

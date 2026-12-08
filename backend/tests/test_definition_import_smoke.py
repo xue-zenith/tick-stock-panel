@@ -23,7 +23,7 @@ from app.services import config_backup
 def _isolated_dirs(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(settings, "data_dir", tmp_path)
     # 注入迁移自内置的信号定义 (signal_limit_up 等) — 回测解析硬依赖
-    from tests.signal_seeds import install_pipeline_caches
+    from signal_seeds import install_pipeline_caches
     install_pipeline_caches(monkeypatch)
     yield tmp_path
 
@@ -143,9 +143,10 @@ def test_import_to_backtest_within_two_minutes(tmp_path: Path, monkeypatch) -> N
     invalidate_custom_signals()  # 信号缓存指向新 data_dir 重载
     # 种子信号 (signal_limit_* 等迁移定义) 的缓存被上一行清掉, 重新注入 —
     # 并把刚导入的 e2e 信号并入同一次编译, 模拟真实进程的合并加载。
+    from signal_seeds import load_seed_definitions
+
     from app.indicators import pipeline
     from app.strategy import custom_signals
-    from tests.signal_seeds import load_seed_definitions
 
     seeds = load_seed_definitions()
     all_signals = [*seeds, _E2E_SIGNAL]

@@ -45,7 +45,7 @@ from pathlib import Path
 import polars as pl
 
 from app.market_time import CN_TZ, cn_now, cn_today
-from app.parquet import scan_daily_parquet
+from app.parquet import parquet_glob, scan_daily_parquet
 from app.services.fs_utils import atomic_write_text
 
 logger = logging.getLogger(__name__)
@@ -183,6 +183,10 @@ def _order_sort_key(order: dict) -> tuple:
 
 # ── 账户 ────────────────────────────────────────────────
 def get_account(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> dict | None:
+    return _read_account(data_dir, account_id)
+
+
+def _read_account(data_dir: Path, account_id: str) -> dict | None:
     p = _root(data_dir, account_id) / "account.json"
     if not p.exists():
         return None
@@ -298,6 +302,8 @@ def update_settings(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID, **fiel
         acc = get_account(data_dir, account_id)
         if acc is None:
             raise ValueError("尚未创建模拟账户")
+        if fields.get("frozen") is not None:
+            acc["status"] = "frozen" if fields["frozen"] else "active"
         if "queue_limit_orders" in fields and fields["queue_limit_orders"] is not None:
             acc["queue_limit_orders"] = bool(fields["queue_limit_orders"])
         for key, lo, hi in (
@@ -627,7 +633,7 @@ def replay_positions(
                         lots: [{date: 'YYYY-MM-DD', qty}]}}
     corp_action 行: 数量乘 factor、成本除以 factor、日期归属保持原 buy_date。
     """
-    acc = get_account(data_dir, account_id)
+    acc = _read_account(data_dir, account_id)
     cash = float(acc["initial_cash"]) if acc else 0.0
     positions: dict[str, dict] = {}
     for f in fills if fills is not None else load_fills(data_dir, account_id):
@@ -709,8 +715,14 @@ def _available_of(pos: dict, today: str | None = None) -> int:
 
 def _append_fill(data_dir: Path, fill: dict, account_id: str = DEFAULT_ACCOUNT_ID) -> None:
     p = _fills_path(data_dir, account_id)
-    with account_lock(data_dir, account_id), p.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(fill, ensure_ascii=False) + "\n")
+    record = json.dumps(fill, ensure_ascii=False).encode("utf-8") + b"\n"
+    with account_lock(data_dir, account_id), p.open("a+b") as stream:
+        if stream.tell():
+            stream.seek(-1, 2)
+            if stream.read(1) != b"\n":
+                # 上次追加只留下半行; 保留原始字节, 让新成交仍可独立重放。
+                record = b"\n" + record
+        stream.write(record)
 
 
 def _materialize(
@@ -1110,7 +1122,7 @@ def _index_close_uncached(data_dir: Path, day: str) -> float | None:
     base / f"date={day}"
     try:
         df = (
-            scan_daily_parquet((base / "**" / "*.parquet").as_posix())
+            scan_daily_parquet(parquet_glob(base))
             .filter((pl.col("symbol") == "000300.SH") & (pl.col("date") == _date.fromisoformat(day)))
             .select("close")
             .collect()
@@ -1152,7 +1164,7 @@ def _factor_on(data_dir: Path, symbol: str, asset_type: str, day: str) -> float 
 def _factor_on_uncached(p: Path, symbol: str, day: str) -> float | None:
     try:
         df = (
-            pl.scan_parquet(p.as_posix())
+            pl.scan_parquet(p.as_posix(), glob=False)
             .filter((pl.col("symbol") == symbol) & (pl.col("trade_date") == _date.fromisoformat(day)))
             .select("ex_factor")
             .collect()

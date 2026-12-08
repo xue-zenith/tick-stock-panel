@@ -44,6 +44,7 @@ import pyarrow.parquet as pq
 from app.data_providers.base import ProviderRequestError
 from app.data_providers.normalizer import DAILY_COLS, normalize_daily
 from app.indicators.pipeline import filter_halt_days
+from app.market_time import cn_today
 from app.plugins.fuyao import client as fuyao_client
 from app.plugins.fuyao.client import (
     HISTORICAL_BATCH_LIMIT,
@@ -257,7 +258,7 @@ def _dump_covers(dump: pl.DataFrame, start_d: date, end_d: date) -> bool:
 def _dump_date_range(path: Path) -> tuple[date | None, date | None]:
     """lazy 读 parquet 的 date_ms 边界(走元数据/少量行组, 不整读大文件)。"""
     row = (
-        pl.scan_parquet(path)
+        pl.scan_parquet(path, glob=False)
         .select(
             pl.from_epoch(pl.col("date_ms").min() + _SH_MS, time_unit="ms").dt.date().alias("dmin"),
             pl.from_epoch(pl.col("date_ms").max() + _SH_MS, time_unit="ms").dt.date().alias("dmax"),
@@ -387,7 +388,7 @@ class FuyaoProvider:
         memo = self._dump_memo.get(dump_kind)
         if memo is not None:
             return memo
-        df = pl.read_parquet(self._ensure_dump_path(dump_kind, cache_prefix))
+        df = pl.read_parquet(self._ensure_dump_path(dump_kind, cache_prefix), glob=False)
         self._dump_memo[dump_kind] = df
         return df
 
@@ -915,7 +916,7 @@ class FuyaoProvider:
         - 同日拆行(如分红/送转各一行)按成分合并后推导, 顺序不可反;
         - 配股但配股价缺失 → 无法推导, 过滤。
         """
-        today = datetime.now().date()
+        today = cn_today()
         df = self._ensure_dump(_ADJ_DUMP_KIND, "adj_factors").rename({"thscode": "symbol"})
         df = (
             df.with_columns(
@@ -1191,7 +1192,7 @@ class FuyaoProvider:
             path = self._ensure_daily_big_dump(None)
             if path is None:
                 return None
-            sources = [self._closes_scan(pl.scan_parquet(path))]
+            sources = [self._closes_scan(pl.scan_parquet(path, glob=False))]
             ten = self._dump_memo.get(_DAILY10_DUMP_KIND)
             if ten is not None:
                 sources.append(self._closes_scan(ten.lazy()))
@@ -1201,7 +1202,7 @@ class FuyaoProvider:
                 except FuyaoError as e:
                     logger.info("扶摇 10d dump 不可用, 配价仅用 10 年 dump: %s", e)
                 else:
-                    sources.append(self._closes_scan(pl.scan_parquet(p10)))
+                    sources.append(self._closes_scan(pl.scan_parquet(p10, glob=False)))
             win = bounds.select(
                 "symbol",
                 (pl.col("first_ex") - pl.duration(days=_PREV_CLOSE_BACKDAYS)).alias("lo"),

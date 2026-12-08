@@ -1,30 +1,32 @@
-import { useEffect, useState, useCallback, useRef, useMemo } from 'react'
+import { useEffect, useState, useCallback, useMemo } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { X } from 'lucide-react'
-import { type KlineRow, type FinancialMetricRecord } from '@/lib/api'
+import { type KlineRow } from '@/lib/api'
 import { klineDailyQueryOptions, klineMinuteQueryOptions, klineMinuteRangeQueryOptions, DEFAULT_INTRADAY_DAYS, cnToday } from '@/lib/kline'
 import { useQuoteSubscription } from '@/lib/useQuoteSubscription'
 import { StockInfoBar } from '@/components/StockInfoBar'
+import { StockInfoBarCustomizer } from '@/components/StockInfoBarCustomizer'
 import { StockDailyKChart, getDefaultRange, toOHLC } from '@/components/StockDailyKChart'
 import { StockIntradayChart } from '@/components/StockIntradayChart'
-import { financialMetricsQueryOptions, useFinancialMetrics } from '@/lib/useFinancials'
+import { financialMetricsQueryOptions, useFinancialMetrics, useFinancialShares } from '@/lib/useFinancials'
 import { useCapabilities } from '@/lib/useSharedQueries'
 import { scheduleNeighborPrefetch } from '@/lib/neighborPrefetch'
 import type { ChartMarker, ChartPriceLine, ChartRange, ChartRenderer } from '@/lib/chart-types'
 import { dailyChartHeight } from '@/lib/chart-layout'
-import {
-  loadInfoFields,
-  saveInfoFields,
-  buildInfoExtColumnsParam,
-  type ColumnConfig,
-} from '@/lib/stock-info-fields'
+import './charts/chart-comparison.css'
+import { buildInfoExtColumnsParam } from '@/lib/stock-info-fields'
+import { useStockInfoBarLayout } from '@/lib/useStockInfoBarLayout'
 
 interface Props {
+  customIndicators?: boolean
   symbol: string
   onAssetType?: (assetType: 'stock' | 'etf' | 'index') => void
   renderer?: ChartRenderer
   /** 详情顶栏已有名称时可隐藏报价条的重复身份；独立面板默认保留。 */
   showQuoteIdentity?: boolean
+  showInfoBarCustomizer?: boolean
+  /** 宿主可让信息条快捷入口共用其配置弹窗。 */
+  onCustomizeInfoBar?: () => void
   height?: number
   showIntraday?: boolean
   className?: string
@@ -32,6 +34,8 @@ interface Props {
   onSelectDate?: (date: string) => void
   /** 回放等场景可控制分时日期；未传时沿用自动选择最新日的行为。 */
   selectedDate?: string | null
+  /** 策略日同时用作日 K 标记和分时初始日期，点击其他蜡烛仍可联动。 */
+  strategyDate?: string
   onIntradayClose?: () => void
   /** 外部传入的日期范围 */
   dateRange?: { start: string; end: string }
@@ -66,16 +70,28 @@ interface Props {
 
 export { getDefaultRange }
 
+function latestDisclosed<T extends { announce_date?: string | null; period_end: string }>(records: T[] | undefined, date: string): T | undefined {
+  return records?.reduce<T | undefined>((latest, record) => {
+    if (!record.announce_date || record.announce_date.slice(0, 10) > date) return latest
+    if (!latest || record.period_end > latest.period_end
+      || (record.period_end === latest.period_end && record.announce_date > latest.announce_date!)) return record
+    return latest
+  }, undefined)
+}
+
 export function StockPanel({
   symbol,
   onAssetType,
   renderer = 'echarts',
   showQuoteIdentity = true,
+  showInfoBarCustomizer = true,
+  onCustomizeInfoBar,
   height = 520,
   showIntraday = true,
   className,
   onSelectDate,
   selectedDate: controlledSelectedDate,
+  strategyDate,
   onIntradayClose,
   dateRange: externalDateRange,
   markers,
@@ -96,20 +112,14 @@ export function StockPanel({
   dailyKlineFlex = 'flex-1',
   visibleBars,
   addedDate,
+  customIndicators = false,
 }: Props) {
   const [linkedPrice, setLinkedPrice] = useState<number | null>(null)
-  const [internalSelectedDate, setSelectedDate] = useState<string | null>(null)
-  const selectedDate = controlledSelectedDate === undefined ? internalSelectedDate : controlledSelectedDate
-  const dateSelectedByUser = useRef(false)
+  const [userDateSelection, setUserDateSelection] = useState<{ symbol: string; date: string; strategyDate?: string } | null>(null)
   const [intradayDismissed, setIntradayDismissed] = useState(false)
-  // 信息条指标配置提升到此层：同时供 StockInfoBar 渲染与 StockDailyKChart 请求 ext 数据
-  const [fields, setFields] = useState<ColumnConfig[]>(loadInfoFields)
+  const { fields } = useStockInfoBarLayout()
+  const [customizerOpen, setCustomizerOpen] = useState(false)
   const extColumns = useMemo(() => buildInfoExtColumnsParam(fields), [fields])
-
-  const handleFieldsChange = useCallback((next: ColumnConfig[]) => {
-    setFields(next)
-    saveInfoFields(next)
-  }, [])
 
   // 财务指标：仅当信息条配置含可见的财务字段且用户具备财务数据能力 (financial) 时才请求
   // 无能力时跳过请求, 避免后端抛 CapabilityDenied (403) 导致 free/starter 档弹错误提示
@@ -125,8 +135,14 @@ export function StockPanel({
   const defaultDateRange = getDefaultRange()
   const rangeStart = externalDateRange?.start ?? defaultDateRange.start
   const rangeEnd = externalDateRange?.end ?? defaultDateRange.end
+  const today = cnToday()
+  const historicalStrategy = !!strategyDate && strategyDate < today
+  const historicalQuote = !!strategyDate && rangeEnd < today
+  const needsShareHistory = historicalQuote && hasFinancialCap && fields.some(field => field.visible
+    && field.source.type === 'builtin' && ['market_cap', 'float_market_cap', 'turnover'].includes(field.source.key))
+  const shares = useFinancialShares(needsShareHistory ? symbol : undefined)
   const dateRange = useMemo(() => ({ start: rangeStart, end: rangeEnd }), [rangeStart, rangeEnd])
-  useQuoteSubscription(symbol, rangeEnd >= cnToday())
+  useQuoteSubscription(symbol, rangeEnd >= today)
 
   // 日K查询由本组件持有 (与 StockDailyKChart 共享同一 cache key/配置, 只发一次请求)。
   // 信息条直接读 query data: 切股到已预取邻股时首帧即有数据, 配合 StockInfoBar 加载态占位,
@@ -142,16 +158,14 @@ export function StockPanel({
   }, [kline.data?.asset_type, onAssetType])
 
   const handleDateClick = useCallback((date: string) => {
-    dateSelectedByUser.current = true
-    setSelectedDate(date)
+    setUserDateSelection({ symbol, date, strategyDate })
     setIntradayDismissed(false)
     onSelectDate?.(date)
-  }, [onSelectDate])
+  }, [symbol, strategyDate, onSelectDate])
 
-  // 当前日K就绪后, 等可见查询空闲再串行预取邻股, 避免首屏争抢公网带宽。
-  // 日K/分时预取 staleTime 30s 防来回切换重复请求; 成为当前股后 useQuery(staleTime=0) 立即后台刷新,
-  // SSE 也只按焦点股精准失效, 实时性不受影响。财务指标与正式查询同 staleTime, 5min 内不重复拉取。
-  // prefetchKey 按内容 join: 自选页 navList 随行情 tick 重建但邻股集合通常不变, 避免 effect 每次 tick 重跑。
+  // 当前日K就绪后, 等可见查询空闲再串行预取邻股, 避免首屏争抢带宽。
+  // 按当前视图按需预取: 日K视图只预取日K+单日分时(+财务), 不把分时tab的 minute-range
+  // 和无date分钟请求混进日K切股热路径 (否则切走后还会给旧股补发无date分时与多日分时)。
   const qc = useQueryClient()
   const prefetchKey = prefetchSymbols?.join(',') ?? ''
   useEffect(() => {
@@ -165,59 +179,73 @@ export function StockPanel({
         const date = res?.rows?.at(-1)?.date
         lastDate = date ? String(date).slice(0, 10) : undefined
       })
-      // 独立排队, 切股/关闭后的日K响应不会继续级联分钟请求。
-      tasks.push(async () => {
-        if (lastDate) await qc.prefetchQuery({ ...klineMinuteQueryOptions(s, lastDate, true), staleTime: 30_000 })
-      })
+      if ((!infoBarOnly && showIntraday && !intradayDismissed) || (infoBarOnly && strategyDate)) {
+        // 独立排队, 切股/关闭后的日K响应不会继续级联分钟请求。
+        tasks.push(async () => {
+          const date = strategyDate || lastDate
+          if (date) await qc.prefetchQuery({ ...klineMinuteQueryOptions(s, date, !historicalStrategy), staleTime: 30_000 })
+        })
+      }
       if (hasFinanceField && hasFinancialCap) {
         tasks.push(() => qc.prefetchQuery(financialMetricsQueryOptions(s)))
       }
-      tasks.push(() => qc.prefetchQuery({ ...klineMinuteRangeQueryOptions(s, intradayDays), staleTime: 30_000 }))
-      tasks.push(() => qc.prefetchQuery({ ...klineMinuteQueryOptions(s, undefined, true), staleTime: 30_000 }))
+      if (infoBarOnly && !strategyDate) {
+        tasks.push(() => qc.prefetchQuery({ ...klineMinuteRangeQueryOptions(s, intradayDays), staleTime: 30_000 }))
+        tasks.push(() => qc.prefetchQuery({ ...klineMinuteQueryOptions(s, undefined, true), staleTime: 30_000 }))
+      }
     }
-    return scheduleNeighborPrefetch(qc, symbol, tasks)
-  }, [prefetchKey, symbol, dateRange, extColumns, hasFinanceField, hasFinancialCap, intradayDays, qc, kline.isSuccess, kline.isPlaceholderData])
+    return scheduleNeighborPrefetch(qc, symbol, tasks, 200)
+  }, [prefetchKey, symbol, dateRange, strategyDate, historicalStrategy, extColumns, hasFinanceField, hasFinancialCap, infoBarOnly, showIntraday, intradayDismissed, intradayDays, qc, kline.isSuccess, kline.isPlaceholderData])
 
-  // symbol 变化时重置分时相关状态，避免切股后残留旧日期。
-  // 日K信息直接读 query data (切股到已预取邻股首帧即有), 无需清空或门控。
-  const prevSymbol = useRef<string | null>(symbol)
+  // symbol 变化时清空跨图联动悬停价; 分时选中日按 symbol 派生, 切股到已预取邻股首帧即有,
+  // 不再经 useEffect 先置空再回填导致右侧分时列闪退重挂。
   useEffect(() => {
-    if (prevSymbol.current === symbol) return
-    prevSymbol.current = symbol
-    dateSelectedByUser.current = false
-    setSelectedDate(null)
     setLinkedPrice(null)
   }, [symbol])
 
-  // 当分时开启、无选中日期时，自动选中最新日期
-  useEffect(() => {
-    if (controlledSelectedDate === undefined && showIntraday && !dateSelectedByUser.current && rows.length > 0 && selectedDate !== rows[rows.length - 1].date) {
-      setSelectedDate(rows[rows.length - 1].date)
-    }
-  }, [controlledSelectedDate, showIntraday, selectedDate, rows])
+  const latestRowDate = showIntraday && rows.length > 0 ? rows[rows.length - 1].date : null
+  const internalSelectedDate = userDateSelection?.symbol === symbol && userDateSelection.strategyDate === strategyDate
+    ? userDateSelection.date : strategyDate ?? latestRowDate
+  const selectedDate = controlledSelectedDate === undefined ? internalSelectedDate : controlledSelectedDate
 
   const selectedIdx = selectedDate ? rows.findIndex(r => r.date === selectedDate) : -1
   const selectedRow = selectedIdx >= 0 ? rows[selectedIdx] : undefined
   const prevClose = selectedIdx > 0
     ? rows[selectedIdx - 1].close
     : undefined
+  const intradayColumnVisible = showIntraday && !intradayDismissed && (
+    !!selectedDate || (renderer === 'lightweight' && customIndicators && kline.isPending)
+  )
+  const pairedCharts = renderer === 'lightweight' && customIndicators && intradayColumnVisible
   if (!symbol) return null
 
   // 财务指标最新一期（metrics 按 period_end 排序，取首项）
-  const financialMetrics: FinancialMetricRecord | undefined = financials.data?.data?.[0]
+  const financialMetrics = historicalQuote
+    ? latestDisclosed(financials.data?.data, rangeEnd)
+    : financials.data?.data?.[0]
+  const historicalShares = historicalQuote ? latestDisclosed(shares.data?.data, rangeEnd) : undefined
+  const missingStrategyBar = strategyDate && rangeStart <= strategyDate && strategyDate <= rangeEnd
+    && kline.isSuccess && !kline.isPlaceholderData && !rows.some(row => row.date === strategyDate)
 
   return (
-    <div className={className}>
-      <StockInfoBar
+    <div className={`${className ?? ''} ${renderer === 'lightweight' && customIndicators ? 'stock-chart-pair-container' : ''}`}>
+      {missingStrategyBar && (
+        <p className="pb-3 text-xs text-secondary">{strategyDate} 暂无日 K 行情</p>
+      )}
+      {(!missingStrategyBar || rangeEnd !== strategyDate) && <StockInfoBar
         freshness={kline.data?.quote_freshness}
         assetType={kline.data?.asset_type}
         symbol={symbol}
         showIdentity={showQuoteIdentity}
         name={name}
-        stockInfo={stockInfo}
+        stockInfo={historicalQuote ? {
+          ...stockInfo,
+          total_shares: historicalShares?.total_shares ?? undefined,
+          float_shares: historicalShares?.float_shares ?? undefined,
+        } : stockInfo}
         rows={rawRows}
         fields={fields}
-        onFieldsChange={handleFieldsChange}
+        onCustomize={showInfoBarCustomizer ? onCustomizeInfoBar ?? (() => setCustomizerOpen(true)) : undefined}
         financialMetrics={financialMetrics}
         onMonitor={onMonitor}
         inWatchlist={inWatchlist}
@@ -225,19 +253,24 @@ export function StockPanel({
         onRemoveFromWatchlist={onRemoveFromWatchlist}
         watchlistPending={watchlistPending}
         addedDate={addedDate}
-      />
+      />}
+
+      {customizerOpen && <StockInfoBarCustomizer onClose={() => setCustomizerOpen(false)} />}
 
       {infoBarOnly ? null : (
-      <div className={renderer === 'lightweight'
+      <div className={pairedCharts ? 'stock-chart-pair overflow-hidden rounded-lg border border-border/70' : renderer === 'lightweight'
         ? `grid min-w-0 grid-cols-1 items-start overflow-hidden rounded-lg border border-border/70 ${showIntraday && selectedDate && !intradayDismissed ? 'xl:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]' : ''}`
         : 'flex gap-3 items-start'}>
         <StockDailyKChart
+          alignedLayout={pairedCharts}
+          customIndicators={customIndicators}
           symbol={symbol}
           renderer={renderer}
           height={height}
-          className={renderer === 'lightweight' ? 'min-w-0' : `${dailyKlineFlex} min-w-0`}
+          className={pairedCharts ? 'stock-chart-column stock-chart-column--daily min-w-0' : renderer === 'lightweight' ? 'min-w-0' : `${dailyKlineFlex} min-w-0`}
           dateRange={dateRange}
           markers={markers}
+          strategyDate={strategyDate}
           ranges={ranges}
           priceLines={priceLines}
           showLimitMarkers={showLimitMarkers}
@@ -250,8 +283,8 @@ export function StockPanel({
           addedDate={addedDate}
         />
 
-        {showIntraday && selectedDate && !intradayDismissed && (
-          <div className={renderer === 'lightweight' ? 'relative min-w-0 border-t border-border/60 xl:border-l xl:border-t-0' : 'relative flex-1 min-w-0 border-l border-border pl-3'}>
+        {intradayColumnVisible && (
+          <div className={pairedCharts ? 'stock-chart-column stock-chart-column--minute relative min-w-0 border-border/60' : renderer === 'lightweight' ? 'relative min-w-0 border-t border-border/60 xl:border-l xl:border-t-0' : 'relative flex-1 min-w-0 border-l border-border pl-3'}>
             <button
               onClick={() => onIntradayClose ? onIntradayClose() : setIntradayDismissed(true)}
               className={renderer === 'lightweight' ? 'absolute right-2 top-2 z-10 flex h-6 w-6 items-center justify-center rounded text-muted transition-colors hover:bg-elevated hover:text-foreground' : 'absolute -left-1.5 -top-1.5 z-10 flex h-5 w-5 items-center justify-center rounded-full border border-border bg-surface text-muted shadow-sm transition-colors hover:text-foreground hover:bg-elevated'}
@@ -260,19 +293,30 @@ export function StockPanel({
             >
               <X className="h-3 w-3" />
             </button>
-            <StockIntradayChart
-              symbol={symbol}
-              renderer={renderer}
-              date={selectedDate}
-              height={renderer === 'lightweight' ? dailyChartHeight(height, 1) : height}
-              prevClose={prevClose}
-              dailySummary={selectedRow}
-              onPriceHover={setLinkedPrice}
-              onPriceDoubleClick={onPriceDoubleClick}
-              currentPrice={rows[rows.length - 1]?.close}
-              priceLines={priceLines}
-              refetchIntervalMs={refetchIntervalMs}
-            />
+            {selectedDate ? (
+              <StockIntradayChart
+                alignedLayout={pairedCharts}
+                customIndicators={customIndicators}
+                strategyReview={!!strategyDate}
+                symbol={symbol}
+                renderer={renderer}
+                date={selectedDate}
+                height={renderer === 'lightweight' && !customIndicators ? dailyChartHeight(height, 1) : height}
+                prevClose={prevClose}
+                dailySummary={selectedRow}
+                onPriceHover={setLinkedPrice}
+                onPriceDoubleClick={onPriceDoubleClick}
+                currentPrice={rows[rows.length - 1]?.close}
+                priceLines={priceLines}
+                refetchIntervalMs={refetchIntervalMs}
+              />
+            ) : (
+              <div className={pairedCharts ? 'stock-chart-stack' : undefined} style={{ minHeight: height }}>
+                <div className={pairedCharts ? 'stock-chart-full-state px-3 py-2 text-xs text-muted' : 'px-3 py-2 text-xs text-muted'}>
+                  分时加载中…
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

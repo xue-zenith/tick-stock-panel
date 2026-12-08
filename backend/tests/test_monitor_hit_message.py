@@ -10,9 +10,9 @@ import tempfile
 from pathlib import Path
 
 import polars as pl
+from signal_seeds import materialize_data_root
 
 from app.strategy.monitor import MonitorRuleEngine
-from tests.signal_seeds import materialize_data_root
 
 # 信号列已定义驱动: 标签 (signal_* → 中文名) 从种子定义目录解析,
 # 不依赖运行目录的用户数据。

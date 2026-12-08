@@ -30,14 +30,14 @@ from datetime import time as dt_time
 
 import polars as pl
 
-from app.market_time import cn_now, cn_today
-from app.tickflow.capabilities import Cap
-from app.tickflow.rate_limits import (
+from app.data_providers.capability_set import Cap
+from app.data_providers.rate_limits import (
     apply_safety_rpm,
     chunked,
     resolve_limit,
     sleep_between_batches,
 )
+from app.market_time import cn_now, cn_today
 
 logger = logging.getLogger(__name__)
 
@@ -103,7 +103,7 @@ class DepthService:
     # ================================================================
 
     def boot_check(self) -> None:
-        """启动补跑: 当天 depth5 文件不存在则后台 finalize 一次; 已存在则恢复内存缓存。
+        """启动补跑: 优先恢复最近交易日的定版 parquet; 仅在当日收盘后且未定版时补跑。
 
         finalize 是按批节流的全市场网络拉取 (最坏可达分钟级), 放后台线程执行,
         不阻塞 lifespan (否则端口绑定被推迟, 桌面版表现为启动长时间白屏);
@@ -116,6 +116,21 @@ class DepthService:
         if self._persisted_for_date(today):
             # parquet 已存在: 恢复内存缓存(避免重启后每次查询都读 parquet)
             self._restore_from_parquet(today)
+            return
+        if self._repo is None:
+            return
+        enriched, enriched_date = self._repo.get_enriched_latest()
+        if enriched.is_empty() or enriched_date is None:
+            return
+        if self._persisted_for_date(enriched_date):
+            # 周末/节假日/盘前重启: 已有最近交易日定版 parquet, 仅恢复内存缓存, 绝不覆写历史定版封单
+            self._restore_from_parquet(enriched_date)
+            return
+        if enriched_date != today or cn_now().time() < dt_time(15, 0):
+            logger.info(
+                "depth sealed: 非当日收盘后 (enriched=%s, today=%s), 跳过启动补跑以免覆写历史盘口",
+                enriched_date, today,
+            )
             return
         logger.info("depth sealed: 启动补跑今天定版 (后台)")
         threading.Thread(
@@ -136,7 +151,7 @@ class DepthService:
         if not out.exists():
             return
         try:
-            df = pl.read_parquet(out)
+            df = pl.read_parquet(out, glob=False)
             cache: dict[str, dict] = {}
             for row in df.to_dicts():
                 sym = row.get("symbol")
@@ -470,7 +485,7 @@ class DepthService:
         if not out.exists():
             return {}
         try:
-            df = pl.read_parquet(out)
+            df = pl.read_parquet(out, glob=False)
         except Exception as e:  # noqa: BLE001
             logger.warning("depth5 parquet 读取失败: %s", e)
             return {}
@@ -567,7 +582,7 @@ class DepthService:
         from app.tickflow.policy import tier_label
 
         capset = self._get_capset()
-        lim = capset.limits(__import__("app.tickflow.capabilities", fromlist=["Cap"]).Cap.DEPTH5_BATCH)
+        lim = capset.limits(Cap.DEPTH5_BATCH)
         batch_size = (lim.batch if lim and lim.batch else 100)
         rpm = (lim.rpm if lim and lim.rpm else 30)
 

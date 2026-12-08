@@ -127,7 +127,7 @@ def _cfg(params: dict | None = None, **kw) -> StrategyBacktestConfig:
 
 @pytest.fixture(autouse=True)
 def _migrated_signal_definitions(monkeypatch):
-    from tests.signal_seeds import install_pipeline_caches
+    from signal_seeds import install_pipeline_caches
     install_pipeline_caches(monkeypatch)
 
 
