@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
@@ -16,6 +17,8 @@ from typing import Any, BinaryIO
 
 import polars as pl
 import psutil
+
+logger = logging.getLogger(__name__)
 
 
 class EnrichedGenerationUnavailableError(RuntimeError):
@@ -520,6 +523,7 @@ class EnrichedPublication:
             _ACTIVE_PUBLICATIONS.pop(self._publication_id, None)
 
     def write_parquet(self, df: pl.DataFrame, out: Path) -> None:
+        df = self._dedupe_enriched_partition(df, out)
         out.parent.mkdir(parents=True, exist_ok=True)
         temporary = out.with_name(f".{out.name}.{uuid.uuid4().hex}.tmp")
 
@@ -537,6 +541,25 @@ class EnrichedPublication:
             self._locked_claim(_replace)
         finally:
             temporary.unlink(missing_ok=True)
+
+    def _dedupe_enriched_partition(self, df: pl.DataFrame, out: Path) -> pl.DataFrame:
+        """enriched 分区写入的硬不变量: 同 (symbol, date) 只留一行 (keep=last)。
+
+        所有 enriched 分区写入都经过本漏斗。盘后管道 / 实时 flush / 修补重算
+        多写入者交错时, 任一上游合并缺陷都会在这里被拦下并以 warning 留痕,
+        而不是把重复行写进分区, 阻塞下游矩阵构建 (unique date/symbol 校验)。
+        """
+        if "symbol" not in df.columns or "date" not in df.columns:
+            return df
+        total = df.height
+        deduped = df.unique(subset=["symbol", "date"], keep="last")
+        if deduped.height != total:
+            logger.warning(
+                "enriched 分区写入检测到重复 (symbol, date) 行并已去重: %s (%d -> %d 行), "
+                "请排查上游合并逻辑",
+                out, total, deduped.height,
+            )
+        return deduped
 
     def _record_changed_partition(self, df: pl.DataFrame, out: Path) -> None:
         directory = {"stock": "kline_daily_enriched", "etf": "kline_etf_enriched"}.get(self.asset_type)

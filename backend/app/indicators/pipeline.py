@@ -1803,7 +1803,17 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                     ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
                     out = enriched_base / f"date={ds}" / "part.parquet"
                     out.parent.mkdir(parents=True, exist_ok=True)
-                    date_df = _select_storage_cols(date_df).sort(["symbol"])
+                    date_df = _select_storage_cols(date_df)
+                    if out.exists():
+                        # 分区已存在 (计算耗时数分钟, 期间实时 flush 可能已写入
+                        # 当日分区): 盲替换会丢掉实时行, 改为 merge-upsert,
+                        # 管道重算行覆盖同键实时行 (keep=last)。
+                        existing_rows = pl.read_parquet(out)
+                        date_df = (
+                            pl.concat([existing_rows, date_df], how="diagonal_relaxed")
+                            .unique(subset=["symbol", "date"], keep="last")
+                        )
+                    date_df = date_df.sort(["symbol"])
                     publication.write_parquet(date_df, out)
                     written += date_df.height
                 t_write_new = _t.perf_counter()
@@ -1835,7 +1845,11 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                     if out.exists():
                         existing = pl.read_parquet(out)
                         existing = existing.filter(~pl.col("symbol").is_in(list(sym_set)))
-                        date_df_storage = pl.concat([existing, date_df_storage], how="diagonal_relaxed")
+                        date_df_storage = (
+                            pl.concat([existing, date_df_storage], how="diagonal_relaxed")
+                            # 重算帧内部 fan-out 时不得把重复 (symbol, date) 带进分区
+                            .unique(subset=["symbol", "date"], keep="last")
+                        )
                     date_df_storage = date_df_storage.sort(["symbol"])
                     publication.write_parquet(date_df_storage, out)
                     written += date_df.height

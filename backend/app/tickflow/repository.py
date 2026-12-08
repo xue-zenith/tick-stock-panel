@@ -2483,7 +2483,13 @@ class KlineRepository:
                 incoming = frame.filter(pl.col("date") == day)
             else:
                 incoming = frame
-            merged = pl.concat([keep, incoming], how="diagonal_relaxed").sort(["symbol", "date"])
+            merged = (
+                pl.concat([keep, incoming], how="diagonal_relaxed")
+                # 与实时 upsert 同一不变量: 上游补算 fan-out 时 incoming 不得
+                # 把重复 (symbol, date) 行带进分区 (keep=last, 后到者胜出)。
+                .unique(subset=["symbol", "date"], keep="last")
+                .sort(["symbol", "date"])
+            )
             if merged.equals(existing) and len(paths) <= 1:
                 continue
             with self._write_lock:
@@ -2493,7 +2499,7 @@ class KlineRepository:
                 for path in paths:
                     if path.name != "part.parquet":
                         path.unlink()
-            written += incoming.height
+            written += merged.height - keep.height
         return written
 
     def invalidate_enriched_asset(self, asset_type: str) -> None:
