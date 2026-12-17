@@ -63,6 +63,9 @@ _HIST_INTERVAL_S = 0.08  # 单标的 K 线/事件请求节流
 _HIST_MAX_COUNT = 2600  # count 模式单次上限(≈10.6 年日K, 项目深窗口即 10 年)
 _ADJ_BACKDAYS = 30  # 推导因子时向前找"除权日前收盘"的回看天数(容忍长期停牌)
 _ADJ_FUTURE_DAYS = 15  # 未来已公告事件窗口: 无前收盘自然跳过, 滚动增量轮补上
+# 除权单标的失败连续阈值: 个别退市码返回结构异常是永久性数据问题, 跳过继续;
+# 连续多只失败则是服务端系统性异常(连接/接口整体不可用), 按原语义整轮中止。
+_ADJ_FAIL_STREAK_LIMIT = 10
 _BEIJING = ZoneInfo("Asia/Shanghai")
 
 # 内部指数代码 → TDX 代码(实测 2026-10: 上证指数走 TDX 999999 别名)。
@@ -714,6 +717,7 @@ class TdxQuantProvider:
         end_d = end_time.date() if end_time else date.today()
 
         out_rows: list[dict] = []
+        fail_streak = 0
         for i, symbol in enumerate(symbols):
             try:
                 events = client.divid_factors(symbol, start_d, end_d + timedelta(days=_ADJ_FUTURE_DAYS))
@@ -721,10 +725,20 @@ class TdxQuantProvider:
                 self._trip_auth_breaker(1, str(e), source="除权因子")
                 raise
             except TdxQuantError as e:
-                logger.warning("TdxQuant 除权事件 %s 拉取失败: %s", symbol, e)
-                # 失败不能当作「该股无除权」；由任务层标记失败，整轮不写入
-                # 不完整因子，也避免权限/额度异常后继续请求其余数千只。
-                raise
+                fail_streak += 1
+                logger.warning(
+                    "TdxQuant 除权事件 %s 拉取失败(连续 %d/%d): %s",
+                    symbol, fail_streak, _ADJ_FAIL_STREAK_LIMIT, e)
+                if fail_streak >= _ADJ_FAIL_STREAK_LIMIT:
+                    # 连续多只失败 → 服务端系统性异常, 保留原「整轮中止, 不写
+                    # 不完整因子」语义; 否则单只永久性坏码(退市股返回结构异常
+                    # 等)跳过该只继续, 不再因个别退市码打挂整轮管线。
+                    raise
+                if on_chunk_done:
+                    on_chunk_done(i + 1, len(symbols))
+                time.sleep(_HIST_INTERVAL_S)
+                continue
+            fail_streak = 0
             self._auth_breaker.record_success()
             events = [ev for ev in events if _compact_date(ev.get("Date")) is not None]
             if events:

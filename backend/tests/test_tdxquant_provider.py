@@ -574,6 +574,34 @@ def test_adj_factor_schema_columns():
     assert row["allot_price"] == 5.0
 
 
+def test_adj_factor_single_bad_symbol_isolated_not_fatal():
+    """单只退市码返回结构异常 → 跳过该只, 其余标的事件照常返回, 整轮不打挂。"""
+    fake = _FakeClient()
+    fake.events["000003.SZ"] = tc.TdxQuantError("get_cw_data(000003.SZ) Date/Value/Type 列结构异常")
+    fake.events["600519.SH"] = [
+        {"Date": "20240619", "Type": "1", "Bonus": 30.876, "AllotPrice": 0.0,
+         "ShareBonus": 0.0, "Allotment": 0.0},
+    ]
+    fake.his["600519.SH"] = _closes_raw([("20240618", 30.876), ("20240619", 28.0)])
+    df = _provider(fake).get_adj_factors(
+        ["000003.SZ", "600519.SH"], datetime(2024, 1, 1), datetime(2024, 12, 31)
+    )
+    assert df.height == 1
+    assert df.row(0, named=True)["symbol"] == "600519.SH"
+
+
+def test_adj_factor_consecutive_failures_abort_round():
+    """连续失败达阈值 → 判定服务端系统性异常, 保留整轮中止语义。"""
+    fake = _FakeClient()
+    codes = [f"00000{i}.SZ" for i in range(1, 11)]
+    for code in codes:
+        fake.events[code] = tc.TdxQuantError("get_cw_data 连接失败")
+    with pytest.raises(tc.TdxQuantError):
+        _provider(fake).get_adj_factors(
+            codes, datetime(2024, 1, 1), datetime(2024, 12, 31)
+        )
+
+
 # ---------------------------------------------------------------- provider: depth5
 def test_depth_batch_maps_five_levels(monkeypatch):
     monkeypatch.setattr(tp, "datetime", _FixedDT)
