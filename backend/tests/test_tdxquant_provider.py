@@ -466,6 +466,25 @@ def test_daily_etf_asset_type_unsupported_reports_empty():
     assert chunks == []
 
 
+def test_daily_index_asset_maps_tdx_code_and_keeps_canonical_symbol():
+    """指数日K: 请求走 TDX 码(000001.SH→999999.SH), 输出行保留规范代码,
+    单位口径与个股一致(股→手, 万元→元)。实测依据见 _INDEX_CODE_MAP 注释。"""
+    fake = _FakeClient()
+    fake.his["999999.SH"] = _his_raw(volume="558403520.00", amount="85187847.78")
+    fake.his["399001.SZ"] = _his_raw()
+    df = _provider(fake).get_daily(
+        ["000001.SH", "399001.SZ"],
+        datetime(2026, 1, 1), datetime(2026, 1, 31),
+        asset_type="index",
+    )
+    assert [c["code"] for c in fake.his_calls] == ["999999.SH", "399001.SZ"]
+    assert df["symbol"].to_list() == ["000001.SH", "000001.SH", "399001.SZ", "399001.SZ"]
+    row = df.row(0, named=True)
+    assert row["close"] == 10.5
+    assert row["volume"] == math.floor(558403520.0 / 100)  # 股 → 手
+    assert row["amount"] == pytest.approx(85187847.78 * 10_000)  # 万元 → 元
+
+
 def test_daily_symbol_error_isolated_but_iteration_continues():
     fake = _FakeClient()
     fake.his["600000.SH"] = tc.TdxQuantError("get_his_dats: invalid")

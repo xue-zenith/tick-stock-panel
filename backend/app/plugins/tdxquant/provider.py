@@ -65,7 +65,9 @@ _ADJ_BACKDAYS = 30  # 推导因子时向前找"除权日前收盘"的回看天�
 _ADJ_FUTURE_DAYS = 15  # 未来已公告事件窗口: 无前收盘自然跳过, 滚动增量轮补上
 _BEIJING = ZoneInfo("Asia/Shanghai")
 
-# 内部指数代码 → TDX 快照代码(实测 2026-10: 上证指数走 TDX 999999 别名)
+# 内部指数代码 → TDX 代码(实测 2026-10: 上证指数走 TDX 999999 别名)。
+# 快照与日K共用同一映射(实测 2026-12-17: get_his_dats 对 999999.SH 与
+# 399001.SZ/399006.SZ/000680.SH 原码均返回日K, 数值与本地 TickFlow 数据逐位一致)。
 _INDEX_CODE_MAP = {"000001.SH": "999999.SH"}
 _INDEX_REVERSE_MAP = {v: k for k, v in _INDEX_CODE_MAP.items()}
 
@@ -650,9 +652,12 @@ class TdxQuantProvider:
     ) -> Iterator[pl.DataFrame]:
         """逐标的 count 模式拉日K → 内部契约(原始价, volume 手, amount 元)。
 
-        ETF/指数日K未实测覆盖, asset_type 仅接受 stock, 其余空手而归(上层回退)。
+        指数已实测支持(2026-12-17: 四只核心指数 get_his_dats 返回与本地
+        TickFlow 日K逐位一致, 结构/单位与个股相同); 000001.SH 经
+        _INDEX_CODE_MAP 走 TDX 专用码 999999.SH, 其余指数原码直取, 输出行
+        保留规范代码。ETF 与未知 asset_type 仍空手而归(上层回退)。
         """
-        if not symbols or asset_type != "stock":
+        if not symbols or asset_type not in {"stock", "index"}:
             if on_chunk_done:
                 on_chunk_done(0, 0)
             return
@@ -663,9 +668,10 @@ class TdxQuantProvider:
         end_d = end_time.date() if end_time else date.today()
         span = (end_d - start_d).days if start_d else _HIST_MAX_COUNT * 1.4
         count = _bars_for_window(int(span))
+        code_map = _INDEX_CODE_MAP if asset_type == "index" else {}
         for i, symbol in enumerate(symbols):
             try:
-                raw = client.his_dats(symbol, end_d, count)
+                raw = client.his_dats(code_map.get(symbol, symbol), end_d, count)
             except TdxQuantAuthError as e:
                 self._trip_auth_breaker(1, str(e), source="日K")
                 raise
