@@ -69,6 +69,14 @@ class TdxQuantCallTimeoutError(TdxQuantError):
     """原生调用超过看门狗期限, 已强制复位原生会话。非鉴权错误, 不重试。"""
 
 
+class TdxQuantBadResponseError(TdxQuantError):
+    """服务端已应答但该标的返回内容损坏(结构异常)。
+
+    与连接失败/超时的系统性异常不同: 这是**单标的永久性数据问题**(典型为
+    退市码), 上层应跳过该标的而不计入连续失败中止阈值。
+    """
+
+
 def _force_native_reset(native_cls) -> None:
     """绕过 _SESSION_LOCK 强制复位原生会话(仅看门狗超时路径使用)。
 
@@ -342,13 +350,13 @@ class TdxQuantClient:
         # 使用同一 get_cw_data 端点及 SDK 1.2.2 的四列顺序，单位不变。
         out = self._raw("get_cw_data", str(code).strip(), start, end)
         if not isinstance(out, dict):
-            raise TdxQuantError(f"get_cw_data({code}) 返回异常结构: {type(out)!r}")
+            raise TdxQuantBadResponseError(f"get_cw_data({code}) 返回异常结构: {type(out)!r}")
         if not out:
             return []
         dates, values, types = out.get("Date"), out.get("Value"), out.get("Type", [])
         if (not all(isinstance(v, list) for v in (dates, values, types))
                 or len(dates) != len(values)):
-            raise TdxQuantError(f"get_cw_data({code}) Date/Value/Type 列结构异常")
+            raise TdxQuantBadResponseError(f"get_cw_data({code}) Date/Value/Type 列结构异常")
         records = []
         fields = ("Bonus", "AllotPrice", "ShareBonus", "Allotment")
         for i, item in enumerate(values):

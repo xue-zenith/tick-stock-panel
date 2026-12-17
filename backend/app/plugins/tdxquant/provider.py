@@ -45,6 +45,7 @@ from app.plugins.tdxquant.auth_breaker import AuthCircuitBreaker
 from app.plugins.tdxquant.client import (
     SNAPSHOT_FIELDS,
     TdxQuantAuthError,
+    TdxQuantBadResponseError,
     TdxQuantClient,
     TdxQuantError,
 )
@@ -724,15 +725,23 @@ class TdxQuantProvider:
             except TdxQuantAuthError as e:
                 self._trip_auth_breaker(1, str(e), source="除权因子")
                 raise
+            except TdxQuantBadResponseError as e:
+                # 服务端已应答但该码内容坏 → 单标的永久性问题, 跳过且不计连续
+                # 失败: 宇宙尾部坏码成簇(实测连续 >10 只), 计数会误触发下方
+                # 系统性中止。连接失败/超时/鉴权才代表服务端整体异常。
+                logger.warning("TdxQuant 除权事件 %s 返回坏数据, 跳过: %s", symbol, e)
+                if on_chunk_done:
+                    on_chunk_done(i + 1, len(symbols))
+                time.sleep(_HIST_INTERVAL_S)
+                continue
             except TdxQuantError as e:
                 fail_streak += 1
                 logger.warning(
                     "TdxQuant 除权事件 %s 拉取失败(连续 %d/%d): %s",
                     symbol, fail_streak, _ADJ_FAIL_STREAK_LIMIT, e)
                 if fail_streak >= _ADJ_FAIL_STREAK_LIMIT:
-                    # 连续多只失败 → 服务端系统性异常, 保留原「整轮中止, 不写
-                    # 不完整因子」语义; 否则单只永久性坏码(退市股返回结构异常
-                    # 等)跳过该只继续, 不再因个别退市码打挂整轮管线。
+                    # 连续多只连接失败/超时 → 服务端系统性异常, 保留原「整轮
+                    # 中止, 不写不完整因子」语义。
                     raise
                 if on_chunk_done:
                     on_chunk_done(i + 1, len(symbols))

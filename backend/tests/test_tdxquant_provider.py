@@ -576,9 +576,10 @@ def test_adj_factor_schema_columns():
 
 
 def test_adj_factor_single_bad_symbol_isolated_not_fatal():
-    """单只退市码返回结构异常 → 跳过该只, 其余标的事件照常返回, 整轮不打挂。"""
+    """单只退市码返回结构异常(BadResponse) → 跳过该只, 其余标的事件照常返回。"""
     fake = _FakeClient()
-    fake.events["000003.SZ"] = tc.TdxQuantError("get_cw_data(000003.SZ) Date/Value/Type 列结构异常")
+    fake.events["000003.SZ"] = tc.TdxQuantBadResponseError(
+        "get_cw_data(000003.SZ) Date/Value/Type 列结构异常")
     fake.events["600519.SH"] = [
         {"Date": "20240619", "Type": "1", "Bonus": 30.876, "AllotPrice": 0.0,
          "ShareBonus": 0.0, "Allotment": 0.0},
@@ -586,6 +587,26 @@ def test_adj_factor_single_bad_symbol_isolated_not_fatal():
     fake.his["600519.SH"] = _closes_raw([("20240618", 30.876), ("20240619", 28.0)])
     df = _provider(fake).get_adj_factors(
         ["000003.SZ", "600519.SH"], datetime(2024, 1, 1), datetime(2024, 12, 31)
+    )
+    assert df.height == 1
+    assert df.row(0, named=True)["symbol"] == "600519.SH"
+
+
+def test_adj_factor_bad_response_cluster_not_fatal():
+    """宇宙尾部坏码成簇(实测连续 >10 只 BadResponse) → 全部跳过, 不触发
+    系统性中止; 后续好标的照常产出。"""
+    fake = _FakeClient()
+    codes = [f"6889{i:02d}.SH" for i in range(15)]  # 连续 15 只结构异常
+    for code in codes:
+        fake.events[code] = tc.TdxQuantBadResponseError(
+            f"get_cw_data({code}) Date/Value/Type 列结构异常")
+    fake.events["600519.SH"] = [
+        {"Date": "20240619", "Type": "1", "Bonus": 30.876, "AllotPrice": 0.0,
+         "ShareBonus": 0.0, "Allotment": 0.0},
+    ]
+    fake.his["600519.SH"] = _closes_raw([("20240618", 30.876), ("20240619", 28.0)])
+    df = _provider(fake).get_adj_factors(
+        [*codes, "600519.SH"], datetime(2024, 1, 1), datetime(2024, 12, 31)
     )
     assert df.height == 1
     assert df.row(0, named=True)["symbol"] == "600519.SH"
