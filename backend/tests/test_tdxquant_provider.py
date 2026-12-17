@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -1018,3 +1019,77 @@ def test_get_realtime_indices_reverses_shanghai_alias():
     assert records is not None and len(records) == 1
     assert records[0]["symbol"] == "000001.SH"
     assert records[0]["last_price"] == 3250.5
+
+
+# ---------------------------------------------------------------- client: 原生调用看门狗
+class _FakeNative:
+    """模拟 _NativeTdxAiData: hung_method 模拟 ReceiveSome 挂死, stop() 关闭传输才解堵。"""
+
+    _start_lock = threading.Lock()
+
+    def __init__(self):
+        self.stops = 0
+        self.calls = 0
+        self._unblock = threading.Event()
+        self._dll = SimpleNamespace(stop=self._stop)
+        self._is_started = True
+
+    def _stop(self):
+        self.stops += 1
+        self._unblock.set()
+
+    def hung_method(self, *args):
+        self.calls += 1
+        self._unblock.wait(timeout=10)  # 传输被强制关闭后才能返回
+        return {"Date": []}
+
+    def fast_method(self, *args):
+        self.calls += 1
+        return {"Date": ["20261217"]}
+
+
+class _FakeNativeCls:
+    instance = None
+
+    @classmethod
+    def get_instance(cls):
+        if cls.instance is None:
+            cls.instance = _FakeNative()
+        return cls.instance
+
+
+def _bare_client(native_cls) -> tc.TdxQuantClient:
+    """绕过 __init__(lib 物化/预热), 只装配 _raw 所需字段。"""
+    client = tc.TdxQuantClient.__new__(tc.TdxQuantClient)
+    client._native_cls = native_cls
+    client.api_key = "test-key"
+    client._tqs = SimpleNamespace(_clean=lambda raw: raw)
+    return client
+
+
+def test_raw_fast_call_passes_through_without_reset():
+    _FakeNativeCls.instance = None
+    native = _FakeNativeCls.get_instance()
+    client = _bare_client(_FakeNativeCls)
+    assert client._raw("fast_method") == {"Date": ["20261217"]}
+    assert native.stops == 0 and native._is_started is True
+
+
+def test_raw_timeout_resets_session_and_raises(monkeypatch):
+    """调用超过看门狗期限 → 强制复位会话(stop 调用 + _is_started 复位)并快失败。"""
+    monkeypatch.setattr(tc, "_CALL_DEADLINE_S", 0.3)
+    _FakeNativeCls.instance = None
+    native = _FakeNativeCls.get_instance()
+    client = _bare_client(_FakeNativeCls)
+    with pytest.raises(tc.TdxQuantCallTimeoutError):
+        client._raw("hung_method")
+    assert native.stops >= 1
+    assert native._is_started is False
+    assert native.calls == 1  # 超时不重试
+    # 收尾: 放行被遗弃的 worker 线程退出, 释放 _SESSION_LOCK, 不污染后续测试
+    assert native._unblock.wait(timeout=5)
+    for _ in range(50):
+        if not any(t.name == "tdx-call-hung_method" and t.is_alive()
+                   for t in threading.enumerate()):
+            break
+        time.sleep(0.1)

@@ -48,8 +48,73 @@ _NONE_RETRIES = 2  # 空返回(可能是永久性坏代码)只补试一次
 _RETRY_SLEEP_S = 0.6
 _UNIVERSE_TTL_S = 12 * 3600.0
 
+# 原生调用看门狗: DLL 收包(SyncTransport::ReceiveSome)无超时, 服务端挂起不回包时
+# 调用线程与 DLL 会话请求队列(单 worker)永久阻塞, 协作式取消无法打断, 只能重启
+# 进程(2026-12-17 sample 抓栈实测)。超过该期限强制关闭传输解堵并复位会话,
+# 下一次请求经 _ensure_started 以全新 TCP 会话起跑。0/负值关闭看门狗。
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, "") or default)
+    except (TypeError, ValueError):
+        return default
+
+
+_CALL_DEADLINE_S = _env_float("TICK_TDX_CALL_DEADLINE_S", 60.0)
+
 _SESSION_LOCK = threading.RLock()
 _ACTIVE_SESSION_FP: str | None = None
+
+
+class TdxQuantCallTimeoutError(TdxQuantError):
+    """原生调用超过看门狗期限, 已强制复位原生会话。非鉴权错误, 不重试。"""
+
+
+def _force_native_reset(native_cls) -> None:
+    """绕过 _SESSION_LOCK 强制复位原生会话(仅看门狗超时路径使用)。
+
+    挂死的调用线程仍持有 _SESSION_LOCK(阻塞在 DLL 收包里), 此时唯一能解堵的
+    动作是关闭传输套接字 —— 借原生层自带的 _start_lock 操作, 不等待会话锁。
+    传输关闭后挂死线程随即带错误退出并释放 _SESSION_LOCK; _is_started 复位
+    后, 下一次请求经 _ensure_started 重新 start() 加载全新会话。
+    """
+    native = native_cls.get_instance()
+    start_lock = getattr(native, "_start_lock", None)
+    with start_lock if start_lock is not None else nullcontext():
+        dll = getattr(native, "_dll", None)
+        if dll is not None and hasattr(dll, "stop"):
+            try:
+                dll.stop()
+            except Exception as exc:  # noqa: BLE001 — 原生层关闭异常不得阻塞复位
+                logger.warning("TdxQuant 原生会话强制停止失败(将继续复位): %s", exc)
+        native._is_started = False
+
+
+def _call_native_bounded(native_cls, method: str, args: tuple, deadline_s: float):
+    """单次原生调用 + 看门狗。超时视为会话挂死: 强制复位并抛 TdxQuantCallTimeoutError。
+
+    每次调用用独立线程承载(5931 只串行场景下线程创建开销相对网络节流可忽略);
+    超时后被遗弃的线程在传输关闭后自行退出, 不回收结果。
+    """
+    holder: dict = {}
+
+    def _run() -> None:
+        try:
+            with _SESSION_LOCK:
+                holder["raw"] = getattr(native_cls.get_instance(), method)(*args)
+        except BaseException as exc:  # noqa: BLE001 — 原样转交主线程判定
+            holder["exc"] = exc
+
+    worker = threading.Thread(target=_run, daemon=True, name=f"tdx-call-{method}")
+    worker.start()
+    worker.join(deadline_s)
+    if worker.is_alive():
+        _force_native_reset(native_cls)
+        raise TdxQuantCallTimeoutError(
+            f"{method} 原生调用超过 {deadline_s:.0f}s 无响应, 已强制复位原生会话"
+            "(疑似服务端挂起不回包)")
+    if "exc" in holder:
+        raise holder["exc"]
+    return holder.get("raw")
 
 
 def _session_fingerprint(dll_path: Path, api_key: str) -> str:
@@ -149,13 +214,14 @@ class TdxQuantClient:
         空闲后首连 "Invalid server response" 实测重试即恢复; 坏代码等
         永久错误重试也只会快失败(返回 None), 不至于长阻塞。
         原生调用本身受 _SESSION_LOCK 保护，避免换 Key 时 dll.stop() 与在途请求并发冲突。
+        看门狗超时(_CALL_DEADLINE_S)不重试: 会话已强制复位, 重试只会重新排队,
+        快失败交由调用方既有隔离逻辑处理。
         """
         last: Exception = TdxQuantError(f"{method} 未知失败")
         max_attempts = max(1, retries)
         for attempt in range(max_attempts):
             try:
-                with _SESSION_LOCK:
-                    raw = getattr(self._native_cls.get_instance(), method)(*args)
+                raw = _call_native_bounded(self._native_cls, method, args, _CALL_DEADLINE_S)
                 _raise_response_error(raw, getattr(self, "api_key", ""))
                 out = self._tqs._clean(raw)
                 if out is not None:
@@ -164,6 +230,8 @@ class TdxQuantClient:
                 if attempt + 1 >= min(_NONE_RETRIES, max_attempts):
                     break
             except TdxQuantAuthError:
+                raise
+            except TdxQuantCallTimeoutError:
                 raise
             except Exception as exc:  # noqa: BLE001 — 原生 ctypes 层异常类型不可枚举
                 last = TdxQuantError(f"{method}: {exc}")
