@@ -44,6 +44,7 @@ MAX_TOTAL_BYTES = 64 * 1024 * 1024      # 全包解压总量上限
 SENSITIVE_PREFERENCE_KEYS = (
     "feishu_webhook_url",
     "feishu_webhook_secret",
+    "feishu_webhooks",
     "wecom_webhook_url",
     "custom_webhook_url",
     "wecom_bot_id",
@@ -592,11 +593,20 @@ def _validate_json_object(payload: bytes, *, what: str) -> dict:
 
 def _validate_preferences(payload: bytes) -> dict:
     document = _validate_json_object(payload, what="偏好设置 ")
+    if "stock_preview_prefetch" in document and not isinstance(document["stock_preview_prefetch"], bool):
+        raise ConfigBackupError("相邻股票预加载开关必须为布尔值")
     if "stock_preview_daily_bars" in document:
         from app.services.preferences import valid_stock_preview_daily_bars
 
         if not valid_stock_preview_daily_bars(document["stock_preview_daily_bars"]):
             raise ConfigBackupError("日 K 默认显示根数必须为有效的正整数")
+    if "stock_preview_periods" in document:
+        from app.services.preferences import validate_stock_preview_periods
+
+        try:
+            validate_stock_preview_periods(document["stock_preview_periods"])
+        except ValueError as exc:
+            raise ConfigBackupError(f"个股详情周期配置无效：{exc}") from exc
     if "stock_info_bar_layout" in document:
         from app.services.stock_info_bar import StockInfoBarLayout
 

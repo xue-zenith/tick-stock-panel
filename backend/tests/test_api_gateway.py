@@ -46,6 +46,12 @@ def test_live_scopes_accepted(tmp_path: Path):
         assert record["scopes"] == [scope]
 
 
+def test_local_mcp_token_through_real_gateway(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from app.api import settings as settings_api
+    from app.bootstrap import middleware
+    from app.services import auth
+
+
 def test_verify_wrong_or_malformed_token(tmp_path: Path):
     _, plaintext = api_tokens.create_token(tmp_path, "t", ["read:market"])
     # 追加字符构造"哈希必不同"的伪 Token — 若替换末位字符, 原值恰好以该字符结尾时会撞上真 Token (1/16 概率)

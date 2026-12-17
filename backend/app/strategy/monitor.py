@@ -16,9 +16,8 @@ import logging
 import math
 import threading
 import time
-from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 import polars as pl
 
@@ -30,6 +29,13 @@ from app.strategy.intraday_signals import INTRADAY_SIGNAL_LABELS, uses_intraday_
 from app.strategy.monitor_rules import date_rule_in_window
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _StrategyBatch:
+    message: str
+    members: list[dict[str, str]]
+
 
 # 字段中文名映射 — 与前端 lib/signals.ts 对齐, 用于告警 message / 推送文案。
 # 信号布尔列 (csg_/csgi_/迁移的 signal_*) 的中文名由 _signal_label 查用户定义,
@@ -190,7 +196,7 @@ class StrategyMonitorService:
         if self._alert_handler:
             try:
                 self._alert_handler(alert)
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 logger.warning("alert handler failed: %s", e)
 
     @staticmethod
@@ -307,7 +313,10 @@ def _build_condition_mask(df: pl.DataFrame, conditions: list[dict], logic: str) 
             return df.head(0)
     if not parts:
         return df.head(0)
-    mask = pl.any_horizontal(parts) if logic == "or" else pl.all_horizontal(parts)
+    if logic == "or":
+        mask = pl.any_horizontal(parts)
+    else:
+        mask = pl.all_horizontal(parts)
     return df.filter(mask)
 
 
@@ -344,9 +353,9 @@ class MonitorRuleEngine:
         # 历史窗口加载器: (target_date, lookback_days) → 多日 enriched DataFrame。
         # 用于声明 filter_history 的策略 (如反包), 实时监控时拼历史窗口 + 今日行情跑策略。
         # 为 None 时, filter_history 策略仍会被跳过 (保持旧行为, 不破坏无历史场景)。
-        self._history_loader: Callable[[_dt.date, int], pl.DataFrame] | None = None
+        self._history_loader: Callable[[_dt.date, int], "pl.DataFrame"] | None = None
         # ETF 版历史窗口加载器 (asset_type=etf 的规则用)。为 None 时 ETF filter_history 策略跳过。
-        self._history_loader_etf: Callable[[_dt.date, int], pl.DataFrame] | None = None
+        self._history_loader_etf: Callable[[_dt.date, int], "pl.DataFrame"] | None = None
         self._active_matrix_snapshots: dict[str, Any] = {}
         # 本轮 evaluate() 产出的策略结果: strategy_id → {rows, total, as_of}
         # 供策略页实时回显复用 (/api/screener/cached 端点直接读取, 避免重跑)。
@@ -559,6 +568,8 @@ class MonitorRuleEngine:
         self._active_matrix_snapshots.pop(asset_type, None)
         if asset_type == "stock":
             self._latest_strategy_results = {}
+            self._building_strategy_results = {}
+            self._latest_strategy_result_ids.clear()
 
     def consume_strategy_result_updates(self) -> bool:
         """返回并清除本轮成功写入的股票策略实时结果标记。"""
@@ -601,7 +612,6 @@ class MonitorRuleEngine:
 
     def evaluate(self, df: pl.DataFrame, asset_type: str = "stock",
                  reset_strategy_results: bool = True,
-                 skip_strategy: bool = False,
                  rule_types: frozenset[str] | None = None) -> list[dict]:
         """行情更新后评估规则。
 
@@ -630,6 +640,14 @@ class MonitorRuleEngine:
 
         now = time.time()
         events: list[dict] = []
+        # 每轮行情都用同一份规则快照准备矩阵并评估，避免期间增删规则导致结果不一致。
+        rules = {
+            rule_id: rule for rule_id, rule in list(self._rules.items())
+            if rule.get("enabled", True)
+            and rule.get("asset_type", "stock") == asset_type
+            and (rule_types is None or rule.get("type", "signal") in rule_types)
+            and rule.get("type") not in {"sector", "abnormal", "date"}
+        }
         # 原子化: reset 轮 (股票轮) 时先把本轮结果写到临时容器, 算完后一次性替换
         # _latest_strategy_results。这样 /cached 并发读取永远拿到完整结果,
         # 不会在「清空 → 逐个回填」窗口里读到空中间态 (曾导致策略页闪烁)。
@@ -641,20 +659,16 @@ class MonitorRuleEngine:
         matrix_rules: list[dict] = []
         params_map: dict[str, dict] = {}
         overrides_map: dict[str, dict] = {}
-        if self._strategy_engine is not None and not skip_strategy:
-            for rule in list(self._rules.values()):
-                if (
-                    not rule.get("enabled", True)
-                    or rule.get("type") != "strategy"
-                    or rule.get("asset_type", "stock") != asset_type
-                ):
+        if self._strategy_engine is not None:
+            for rule in rules.values():
+                if rule.get("type") != "strategy":
                     continue
                 sid = rule.get("strategy_id")
                 if not sid:
                     continue
                 try:
                     strategy = self._strategy_engine.get(sid)
-                except Exception:  # noqa: BLE001
+                except Exception:
                     continue
                 if getattr(strategy, "execution_backend", "polars_expr") != "matrix_native":
                     continue
@@ -712,26 +726,14 @@ class MonitorRuleEngine:
                         overrides_map=overrides_map,
                     )
                 self._active_matrix_snapshots[asset_type] = snapshot
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 self._active_matrix_snapshots.pop(asset_type, None)
                 logger.warning("%s 矩阵策略实时缓存准备失败: %s", asset_type, e)
 
-        # list() 快照: 本方法跑在行情轮询线程, API 线程同时 add/remove 规则
-        # 会触发 "dictionary changed size during iteration", 整轮告警丢失
-        for rule_id, rule in list(self._rules.items()):
-            if rule.get("asset_type", "stock") != asset_type:
-                continue
-            if rule_types is not None and rule.get("type", "signal") not in rule_types:
-                continue
-            if rule.get("type") in ("sector", "abnormal", "date"):
-                # 三者不走行情 DataFrame 评估, 各走 evaluate_sectors / evaluate_abnormal /
-                # evaluate_date_rules 专用路径
-                continue
-            if skip_strategy and rule.get("type") == "strategy":
-                continue
+        for rule_id, rule in rules.items():
             try:
                 events.extend(self._evaluate_rule(df, rule, now))
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 logger.warning("规则评估失败 %s: %s", rule_id, e)
 
         # 一次性提交本轮结果 (原子替换): /cached 读方要么拿到上一轮完整结果,
@@ -1143,10 +1145,9 @@ class MonitorRuleEngine:
                 continue  # 冷却期内, 跳过
             self._last_fire[key] = now
 
-            # 批量事件: name 存放预构建的消息文本
             if is_batch:
                 resolved_name = ""
-                message = name  # name 字段即批量消息
+                message = name.message if isinstance(name, _StrategyBatch) else name
             else:
                 resolved_name = name if name else self._name_map.get(sym)
                 message = rule.get("message", "") or self._default_message(
@@ -1175,11 +1176,13 @@ class MonitorRuleEngine:
                 "conditions": list(rule.get("conditions", [])) if rtype != "strategy" else [],
                 "logic": rule.get("logic", "and") if rtype != "strategy" else "and",
             }
+            if isinstance(name, _StrategyBatch):
+                ev["strategy_members"] = name.members
             events.append(ev)
             if self._alert_handler:
                 try:
                     self._alert_handler(ev)
-                except Exception as e:  # noqa: BLE001
+                except Exception as e:
                     logger.warning("alert handler failed: %s", e)
 
         return events
@@ -1230,7 +1233,7 @@ class MonitorRuleEngine:
         pool_key = (str(rule.get("id", sid)), sid, at)
         try:
             s = self._strategy_engine.get(sid)
-        except Exception:  # noqa: BLE001
+        except Exception:
             # 规则引用了不存在的策略(内置策略已下线): 静默空转最容易骗人,
             # 至少留一条 debug 线索, 避免"看起来在监控其实什么都没跑" (#490)
             logger.debug("monitor: 策略 %s 不存在, 规则 %s 本轮跳过", sid, rule.get("id"))
@@ -1241,9 +1244,9 @@ class MonitorRuleEngine:
         # 运行策略: 复用当前 enriched DataFrame 跳过数据加载
         overrides = {}
         if self._data_dir:
-            try:  # noqa: SIM105
+            try:
                 overrides = _strategy_config.load_override(self._data_dir, sid)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
 
         # 声明 filter_history 的策略 (如反包) 需要多日历史窗口才能判定形态。
@@ -1316,7 +1319,9 @@ class MonitorRuleEngine:
                 # 今日行情始终以实时 df 为准 (盘中逐轮更新, 最接近收盘真相)。
                 # 否则 today 行重复会污染 filter_history 的 .over("symbol") 窗口判定。
                 if "date" in hist_df.columns:
-                    hist_df = hist_df.filter(pl.col("date") != today)
+                    dates = hist_df["date"]
+                    if dates.null_count() or today in dates:
+                        hist_df = hist_df.filter(pl.col("date") != today)
                 # 拼接历史窗口 + 今日实时行情 (filter_history / overlay 偏移都用
                 # .over("symbol") 窗口, 多日天然可用)
                 current_context = StrategyDataContext(
@@ -1329,7 +1334,7 @@ class MonitorRuleEngine:
                         [hist_df, df], how="diagonal_relaxed"
                     ),
                 )
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 logger.warning("策略 %s 加载历史窗口失败, 跳过: %s", sid, e)
                 return []
         try:
@@ -1340,10 +1345,9 @@ class MonitorRuleEngine:
                       if getattr(s, "execution_backend", "polars_expr") == "matrix_native"
                       else None),
                 overrides=overrides,
-                params={**dict(overrides.get("params") or {}),
-                        "__realtime_monitor": getattr(self, "_active_matrix_snapshots", {}).get(at) is not None},
+                params=dict(overrides.get("params") or {}),
             )
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning("策略 %s 执行失败: %s", sid, e)
             return []
 
@@ -1394,17 +1398,10 @@ class MonitorRuleEngine:
         notify_events = set(rule.get("notify_events") or ("pool_entry", "pool_exit"))
         sname = s.meta.get("name", "") or s.meta.get("id", sid)
         row_map: dict[str, dict] = {r["symbol"]: r for r in result.rows}
-        # 名称兜底: 下游只读 row["name"] (缺失时回退 self._name_map)。全市场帧
-        # (~5500 行 × 百余列) 不做 iter_rows 全列展开, 列式取 symbol/name 两列即可。
         try:
-            if "symbol" in df.columns and "name" in df.columns:
-                for symbol, name in zip(
-                    df["symbol"].to_list(), df["name"].to_list(), strict=False,
-                ):
-                    key = str(symbol)
-                    if key and key not in row_map:
-                        row_map[key] = {"name": name}
-        except Exception:  # noqa: BLE001
+            for row in df.iter_rows(named=True):
+                row_map.setdefault(str(row.get("symbol", "")), row)
+        except Exception:
             pass
 
         entry_signal_hits = result.entry_signal_hits
@@ -1459,7 +1456,8 @@ class MonitorRuleEngine:
                     for symbol in symbol_list
                     for signal in signal_map.get(event_type, {}).get(symbol, [])
                 })
-                results.append((event_type, "_batch", message, None, None, hit_signals))
+                members = [{"symbol": symbol, "name": name} for symbol, name in zip(symbol_list, names, strict=True)]
+                results.append((event_type, "_batch", _StrategyBatch(message, members), None, None, hit_signals))
                 continue
             for symbol in symbol_list:
                 row = row_map.get(symbol, {})

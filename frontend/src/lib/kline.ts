@@ -10,17 +10,21 @@
 import { api, type KlineDailyLatestResponse, type KlineDailyResponse } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 
-/** 分时 tab 多日分时默认周期 (StockPanel 预取与弹窗存储回退共用, 避免魔数两处漂移) */
+type KlineQueryContext = { signal?: AbortSignal; meta?: Record<string, unknown> }
+
+/** 分时 tab 多日分时默认周期 */
 export const DEFAULT_INTRADAY_DAYS = 10
 
 export function klineDailyQueryOptions(
   symbol: string,
   dateRange: { start: string; end: string },
   extColumns?: string,
+  compact = false,
 ) {
   return {
-    queryKey: QK.kline(symbol, dateRange.start, dateRange.end, extColumns),
-    queryFn: ({ signal }: { signal?: AbortSignal } = {}) => api.klineDaily(symbol, undefined, dateRange, extColumns, signal),
+    queryKey: QK.kline(symbol, dateRange.start, dateRange.end, extColumns, compact),
+    queryFn: ({ signal, meta }: KlineQueryContext = {}) =>
+      api.klineDaily(symbol, undefined, dateRange, extColumns, signal, compact, meta?.quiet === true),
     // 工厂无 TData 泛型, 参数用 any 以便 useQuery/prefetchQuery 共用
     placeholderData: (prev: any, prevQuery: any) => {
       const prevKey = prevQuery?.queryKey as readonly unknown[] | undefined
@@ -69,7 +73,8 @@ export function mergeLatestKlineRow(
 export function klineMinuteQueryOptions(symbol: string, date?: string, live?: boolean) {
   return {
     queryKey: QK.klineMinute(symbol, date ?? ''),
-    queryFn: ({ signal }: { signal?: AbortSignal } = {}) => api.klineMinute(symbol, date ?? undefined, live, signal),
+    queryFn: ({ signal, meta }: KlineQueryContext = {}) =>
+      api.klineMinute(symbol, date ?? undefined, live, signal, meta?.quiet === true),
   }
 }
 
@@ -135,15 +140,15 @@ export function minuteRefetchInterval(ms?: number) {
 }
 
 /** 多日分时查询配置 — 分时 tab 的 StockMultiDayIntradayChart 与 邻近预取 共用。
- * 内嵌「仅同 symbol 占位」守卫 (key 结构 ['kline-minute-range', symbol, days], index 1 为 symbol),
- * 与 klineDailyQueryOptions 同源, 调用点不再各自手写。 */
-export function klineMinuteRangeQueryOptions(symbol: string, days: number) {
+ * 占位数据只能来自相同标的与截止日期，避免历史回看短暂带入更新的行情。 */
+export function klineMinuteRangeQueryOptions(symbol: string, days: number, asOf?: string) {
   return {
-    queryKey: QK.klineMinuteRange(symbol, days),
-    queryFn: ({ signal }: { signal?: AbortSignal } = {}) => api.klineMinuteRange(symbol, days, signal),
+    queryKey: QK.klineMinuteRange(symbol, days, asOf),
+    queryFn: ({ signal, meta }: KlineQueryContext = {}) =>
+      api.klineMinuteRange(symbol, days, signal, asOf, meta?.quiet === true),
     placeholderData: (prev: any, prevQuery: any) => {
       const prevKey = prevQuery?.queryKey as readonly unknown[] | undefined
-      return prevKey?.[1] === symbol ? prev : undefined
+      return prevKey?.[1] === symbol && prevKey[3] === asOf ? prev : undefined
     },
   }
 }

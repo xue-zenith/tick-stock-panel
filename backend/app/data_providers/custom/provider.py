@@ -339,6 +339,8 @@ class GenericHTTPProvider(CheckedDailyClient):
                 "custom adj_factor: %d/%d symbols missing due to batch failures: %s",
                 len(failed), len(symbols), ", ".join(failed[:20]),
             )
+            if asset_type == "etf":
+                raise ProviderRequestError(f"ETF 复权因子获取失败，涉及 {len(failed)} 只标的")
         return pl.concat(frames, how="diagonal_relaxed") if frames else pl.DataFrame()
 
     def get_realtime(self) -> list[dict]:

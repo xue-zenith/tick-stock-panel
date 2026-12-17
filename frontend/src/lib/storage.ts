@@ -72,6 +72,11 @@ export const storage = {
   /** 个股详情日K异动显示方式 */
   stockDailyMarkerStyle: kv<DailyMarkerStyle>('stock_daily_marker_style'),
 
+  /** 个股 K 线未回补跳空缺口显示状态（默认关闭） */
+  stockDailyShowGaps: kv<boolean>('stock_daily_show_gaps'),
+  /** 个股详情副图的未回补跳空缺口显示状态 */
+  stockPreviewSideShowGaps: kv<boolean>('stock_preview_side_show_gaps'),
+
   /** 个股详情多日分时周期 */
   stockPreviewIntradayDays: kv<number>('stock_preview_intraday_days'),
 
@@ -82,6 +87,7 @@ export const storage = {
   screenerResultColumns: kv<unknown[]>('screener_result_columns'),
   /** 策略结果列表「默认方案」快照 */
   screenerResultColumnsBaseline: kv<unknown[] | null>('screener_result_columns_baseline'),
+  screenerProfileBaselines: kv<Record<string, unknown[]>>('screener_profile_baselines'),
 
   /** 自选列表视图模式 table | card (分组卡片为临时模式, 不持久化) */
   watchlistView:        kv<string>('watchlist_view'),
@@ -191,6 +197,7 @@ export const storage = {
     regimeMinScore?: number | ''
     marketFilterSource?: MarketFilterSource
     entryFilters?: EntryFilters
+    auditFutureLeak?: boolean
     params?: Record<string, any>
     overrides?: Record<string, any>
     strategyConfigSignature?: string

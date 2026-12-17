@@ -9,7 +9,8 @@ ARG BACKEND_EXTRAS=
 ARG CODEX_CLI_VERSION=0.144.3
 
 # === Stage 1: 前端构建 ===
-FROM node:20-alpine AS frontend-builder
+# 只向运行镜像复制静态 dist，在构建机上编译一次，避免用 QEMU 运行 pnpm。
+FROM --platform=$BUILDPLATFORM node:20-alpine AS frontend-builder
 ARG USE_CN_MIRROR=1
 ARG NPM_REGISTRY=https://registry.npmmirror.com
 WORKDIR /build
@@ -20,8 +21,8 @@ RUN if [ "$USE_CN_MIRROR" = "1" ]; then npm config set registry "$NPM_REGISTRY";
     npm install -g pnpm@9
 # 让 pnpm 走镜像源安装依赖
 RUN if [ "$USE_CN_MIRROR" = "1" ]; then pnpm config set registry "$NPM_REGISTRY"; fi
-COPY frontend/package.json frontend/pnpm-lock.yaml* ./
-RUN pnpm install --frozen-lockfile || pnpm install
+COPY frontend/package.json frontend/pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
 COPY frontend/ ./
 RUN pnpm build
 
@@ -75,13 +76,12 @@ RUN if [ "$USE_CN_MIRROR" = "1" ]; then \
 
 # Backend deps
 COPY README.md /README.md
-COPY backend/pyproject.toml backend/uv.lock* ./
+COPY backend/pyproject.toml backend/uv.lock ./
 # Keep the same ../packages relation as the source checkout.
 COPY packages/tivelo-contracts /packages/tivelo-contracts
 COPY packages/tivelo-extensions /packages/tivelo-extensions
 COPY packages/tivelo-data /packages/tivelo-data
 COPY packages/tivelo-market-cn /packages/tivelo-market-cn
-COPY packages/tivelo-backtest /packages/tivelo-backtest
 # uv 原生支持同时挂多个 index(主源 + 备用源),会自动在两源中查找,
 # 比逐个重试更稳健 —— 任一源缺包时另一源补位。
 RUN if [ "$USE_CN_MIRROR" = "1" ]; then \
@@ -91,7 +91,7 @@ RUN if [ "$USE_CN_MIRROR" = "1" ]; then \
     for extra in $BACKEND_EXTRAS; do \
       set -- "$@" --extra "$extra"; \
     done; \
-    uv sync --frozen "$@" || uv sync "$@"
+    uv sync --frozen "$@"
 
 # Backend code
 # 注意:Docker 里 WORKDIR=/app, 而 config.py 的 _PROJECT_ROOT 是按开发布局
@@ -99,9 +99,8 @@ RUN if [ "$USE_CN_MIRROR" = "1" ]; then \
 # 三个关键路径；TSP_DOCKER 也确保 env_file 中的相对 DATA_DIR 按 /app 解析。
 COPY backend/app ./app
 COPY tiers.yaml /app/tiers.yaml
-# 版本号运行时兜底 (issue #513): 非冻结路径 _load_version() 读
-# /app/frontend/package.json, 缺文件会静默回退 _FALLBACK_VERSION 显示旧版本。
-COPY frontend/package.json /app/frontend/package.json
+# 与源码目录保持相同的相对路径，/app/app/__init__.py 上溯两级后读取它。
+COPY frontend/package.json /frontend/package.json
 ENV STATIC_DIR=/app/static \
     TIERS_YAML=/app/tiers.yaml \
     DATA_DIR=/app/data \
@@ -110,6 +109,9 @@ ENV STATIC_DIR=/app/static \
 
 # Frontend 静态产物
 COPY --from=frontend-builder /build/dist ./static
+# Check the actual image inputs without copying local fingerprints into any layer.
+RUN --mount=type=bind,source=scripts/check_distribution.py,target=/tmp/check_distribution.py \
+    python3 -B /tmp/check_distribution.py ./app ./static /packages
 
 # 升级保护清单: 全量程序文件 sha256 基线 (二次开发升级对比用)。
 # 必须在 app/ 与 static/ 都落位之后生成; .venv/data 等由脚本排除规则剔除。
@@ -124,9 +126,7 @@ COPY --from=codex-builder /opt/codex-native /usr/local/bin/codex
 RUN codex --version
 
 ENV PYTHONPATH=/app
-# 运行时 uv 镜像源持久化: CMD 用 `uv run` 启动, 锁与 pyproject 不一致等场景下
-# uv 会在容器内重新解析/安装 —— 无源配置时默认 pypi.org, 国内网络会卡死启动
-# (实测阿里云 ECS)。与构建期 RUN 内的 export 同源, 这里让它跨层存活。
+# 运行时为按需安装的数据源 SDK 保留镜像源。启动只使用构建时装好的依赖。
 ARG PYPI_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
 ARG PYPI_FALLBACK=https://mirrors.aliyun.com/pypi/simple
 ENV UV_DEFAULT_INDEX=${PYPI_INDEX} \
@@ -135,4 +135,4 @@ ENV UV_DEFAULT_INDEX=${PYPI_INDEX} \
 # 此处让日志时间戳等其余 naive 时间也对齐北京时间。
 ENV TZ=Asia/Shanghai
 EXPOSE 3018
-CMD ["uv", "run", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "3018"]
+CMD ["uv", "run", "--no-sync", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "3018"]
