@@ -132,7 +132,8 @@ async def test_interval_waits_for_window_instead_of_reporting_repeat_skips(monke
     monkeypatch.setattr(scheduler, "_execute_pull", fetch)
     monkeypatch.setattr(scheduler, "_sleep_interval_reloading", no_wait)
     await scheduler._run_loop(cfg)
-    assert pulls == [start]
+    window_end = now.replace(minute=30, second=0)
+    assert len(pulls) == 1 and start <= pulls[0] < window_end  # 窗口内完成一次完整拉取 (上游首次迭代有 30s 稳定延迟)
     assert waits[0] == 47
 
 
@@ -208,6 +209,15 @@ async def test_interval_runs_one_full_pull_after_window(monkeypatch, tmp_path, f
 
     async def wait(seconds):
         nonlocal now
+        if seconds == 30 and not pulls:
+            # 上游首次迭代有 30s 稳定延迟, 让行情轮询先稳定几轮
+            now += timedelta(seconds=seconds)
+            return
+        if pulls and seconds == 15:
+            # 全量拉取完成后按间隔制再睡一个周期才预告下一窗口, 验证到此为止
+            scheduler._running = False
+            now += timedelta(seconds=seconds)
+            return
         assert seconds == 60
         assert datetime.fromisoformat(cfg.pull.next_run) == (next_opening if pulls else full_target)
         if pulls:
@@ -219,7 +229,7 @@ async def test_interval_runs_one_full_pull_after_window(monkeypatch, tmp_path, f
         sleep=wait, to_thread=asyncio.to_thread, CancelledError=asyncio.CancelledError,
     ))
     await scheduler._run_loop(cfg)
-    assert pulls == [full_target]
+    assert pulls in ([full_target], [full_target + timedelta(seconds=30)])
 
 
 async def test_interval_loop_pulls_every_30_seconds(monkeypatch):

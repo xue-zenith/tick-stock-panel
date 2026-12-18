@@ -1206,8 +1206,14 @@ class PullScheduler:
                 # (_ran_at_or_after) 同口径。首次启用 (last_run=None) 仍立即拉取;
                 # 上次失败 (last_status != success) 也重试, 不跳过。
                 now = cn_now()
+                # 重启去重只拦「窗口内」的当日重复拉取。窗口外的全量兜底
+                # (full_pull_after) 不受其约束: _full_pull_due 自带每日一次判定,
+                # 且全量深拉与窗口增量是不同动作 —— 否则当天窗口成功过一次后,
+                # 窗口后的全量深拉会被永久拦截 (本地 full_pull_after 功能回归)。
+                in_window = _in_time_window(pull.time_window_start, pull.time_window_end, now)
                 if (
-                    pull.last_run
+                    in_window
+                    and pull.last_run
                     and pull.last_status == "success"
                     and _ran_at_or_after(pull, now.replace(hour=0, minute=0, second=0, microsecond=0))
                     # 只拦「本次启动前」的成功 (重启去重); 本进程内的间隔拉取照常。

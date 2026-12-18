@@ -60,6 +60,9 @@ SOURCE_LABELS = {
 # final 定版确认容差: 快照时间戳允许早于边界 5s 内 (供应商时间戳精度不一)
 _FINAL_CONFIRM_SLACK_MS = 5_000
 
+# 空行情告警限频间隔 (秒): 持续为空时的最小提醒周期
+_EMPTY_QUOTE_WARN_INTERVAL_S = 300
+
 # final 定版边界与重试窗口终点 (北京时间)。收盘窗口终点 15:30, 恰与盘后管道
 # 启动同时: 管道运行期间轮询本就被暂停, 此后未确认的定版不再写盘, 当日分区
 # 由管道按官方日线值级校正 —— 避免定版重试与权威重建互相覆盖。
@@ -359,6 +362,8 @@ class QuoteService:
         self._pending_live_writes: dict[tuple[date, str, bool], tuple[pl.DataFrame, bool]] = {}
         self._last_disk_flush_at: float | None = None
         self._interval = self.DEFAULT_INTERVAL
+        # 空行情告警限频: 源故障期每轮(最快 6s)一条会刷屏 (单日 450+ 条)
+        self._empty_quote_warn_at = 0.0
         self._thread: threading.Thread | None = None
         self._repo = None          # 延迟注入, 避免循环导入
         # SSE 订阅者集合: 每个 /stream 连接一个 QuoteSubscriber, 事件广播到所有订阅者
@@ -950,6 +955,15 @@ class QuoteService:
                 time.sleep(0.5)
                 waited += 0.5
 
+    def _warn_empty_quotes(self, where: str) -> None:
+        """空行情告警限频: 状态持续为空时每 _EMPTY_QUOTE_WARN_INTERVAL_S 秒最多
+        记录一次, 避免源故障期按轮询频率刷屏 (首条仍立即记录, 不丢首次发现)。"""
+        now = time.time()
+        if self._empty_quote_warn_at and now - self._empty_quote_warn_at < _EMPTY_QUOTE_WARN_INTERVAL_S:
+            return
+        self._empty_quote_warn_at = now
+        logger.warning("行情数据为空 (%s)", where)
+
     def _cleanup_day_scoped_state(self) -> None:
         """按日清理 final 同步状态 (键为 (date, phase), 严格无界累积)。
 
@@ -1175,7 +1189,7 @@ class QuoteService:
             return
 
         if not resp:
-            logger.warning("行情数据为空")
+            self._warn_empty_quotes("全市场刷新")
             return
 
         # ---- 解析 API 响应 (临时变量, 用完丢弃) ----
@@ -1245,7 +1259,7 @@ class QuoteService:
         all_etf_symbols = _etf_symbol_set(self._repo)
 
         if not records:
-            logger.warning("行情数据为空")
+            self._warn_empty_quotes("全市场刷新")
             return
 
         # ---- final 定版确认: 快照最大时间戳达到边界 (含容差) 才允许落盘 ----
