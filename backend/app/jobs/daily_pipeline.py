@@ -12,8 +12,10 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from datetime import date as _date
+from datetime import timedelta
 from pathlib import Path
 
 import polars as pl
@@ -22,6 +24,7 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 from app.config import settings
+from app.data_providers.base import ProviderRequestError
 from app.data_providers.capability_set import Cap, CapabilitySet
 from app.indicators.pipeline import filter_halt_days, run_pipeline
 from app.market_time import CN_TZ, cn_now, cn_today
@@ -128,6 +131,73 @@ class PipelineStageError(RuntimeError):
     def __init__(self, errors: list[str]) -> None:
         self.errors = errors
         super().__init__("盘后管道部分阶段失败: " + "; ".join(errors))
+# ── 鉴权间歇拒绝的等待续跑 ──────────────────────────────────────────
+# tdxquant 服务端按时间窗口摆动拒绝 (2026-12-17/18 实测一天内好坏窗口交替),
+# 整段管线跑不完一个窗口就会在 sync_daily/sync_adj 中途被 TdxQuantAuthError
+# 打断 (12-17/12-18 两次 15:35 管线均如此)。此处不再让整轮失败: 等熔断冷却
+# (15 分钟) 后按分区完整度只补缺失标的, 连续 _AUTH_RESUME_ROUNDS 轮仍被拒
+# 才上抛 (账号真坏时 fail-closed, 不会无限刷请求)。
+_AUTH_RESUME_ROUNDS = 3
+_AUTH_RESUME_COOLDOWN_S = 16 * 60  # 熔断冷却 15 分钟 + 余量
+
+
+def _missing_daily_symbols(
+    repo, symbols: list[str], start_date: _date, end_date: _date,
+) -> list[str]:
+    """按 kline_daily 分区完整度返回缺失标的 (区间内任一日无行即缺失)。"""
+    present: set[str] = set()
+    root = repo.store.data_dir / "kline_daily"
+    day = start_date
+    while day <= end_date:
+        part = root / f"date={day.isoformat()}"
+        files = sorted(part.glob("*.parquet"))
+        if files:
+            df = pl.read_parquet([str(f) for f in files], columns=["symbol"])
+            present.update(df["symbol"].unique().to_list())
+        day += timedelta(days=1)
+    return [s for s in symbols if s not in present]
+
+
+def _sync_with_auth_resume(
+    run_round: Callable[[list[str]], object],
+    *,
+    symbols: list[str],
+    emit: Callable,
+    stage: str,
+    progress_pct: int,
+    missing_fn: Callable[[], list[str]] | None = None,
+) -> object:
+    """执行 run_round(待拉标的); ProviderRequestError 打断时等熔断冷却后差量续跑。
+
+    missing_fn 缺省视为每轮全量重试 (适用事件类同步, 如除权因子)。
+    连续 _AUTH_RESUME_ROUNDS 轮仍被拒、或分区已完整仍报错时上抛原异常
+    (fail-closed: 账号真坏时不无限刷请求)。等待期间每分钟 emit 心跳,
+    保持任务进度活跃 (reap_stale 按"进度停滞"判定卡死)。
+    """
+    rounds = 0
+    todo = list(symbols)
+    while True:
+        try:
+            return run_round(todo)
+        except ProviderRequestError as exc:
+            rounds += 1
+            missing = missing_fn() if missing_fn is not None else list(symbols)
+            if not missing or rounds > _AUTH_RESUME_ROUNDS:
+                raise
+            logger.warning(
+                "鉴权拒绝打断 %s (第 %d 轮): 已落盘 %d/%d; %ds 冷却后差量续跑 %d 只 — %s",
+                stage, rounds, len(symbols) - len(missing), len(symbols),
+                _AUTH_RESUME_COOLDOWN_S, len(missing), exc)
+            waited = 0
+            while waited < _AUTH_RESUME_COOLDOWN_S:
+                time.sleep(60)
+                waited += 60
+                emit(stage, progress_pct,
+                     f"鉴权间歇拒绝, 冷却等待 {waited}/{_AUTH_RESUME_COOLDOWN_S}s, 之后差量续跑 {len(missing)} 只",
+                     skip_log=True)
+            todo = missing
+
+
 
 
 def _noop(stage: str, pct: int, msg: str, **kwargs) -> None:
@@ -340,11 +410,16 @@ def run_now(
         def _daily_chunk_progress(cur: int, tot: int) -> None:
             emit("sync_daily", 12 + int(33 * cur / tot),
                  f"日K 批次 {cur}/{tot}", stage_pct=int(100 * cur / tot), skip_log=True)
-        written_daily = kline_sync.sync_and_persist_daily_batch(
-            universe, repo, capset,
-            start_date=_dt.combine(start_date, _dt.min.time()),
-            end_date=_dt.combine(today, _dt.min.time()),
-            on_chunk_done=_daily_chunk_progress,
+        def _daily_sync_round(todo: list[str]) -> int:
+            return kline_sync.sync_and_persist_daily_batch(
+                todo, repo, capset,
+                start_date=_dt.combine(start_date, _dt.min.time()),
+                end_date=_dt.combine(today, _dt.min.time()),
+                on_chunk_done=_daily_chunk_progress,
+            )
+        written_daily = _sync_with_auth_resume(
+            _daily_sync_round, symbols=universe, emit=emit, stage="sync_daily", progress_pct=45,
+            missing_fn=lambda: _missing_daily_symbols(repo, universe, start_date, today),
         )
         gap_days = (today - start_date).days
         new_daily_days = gap_days
@@ -360,11 +435,16 @@ def run_now(
         def _daily_chunk_progress(cur: int, tot: int) -> None:
             emit("sync_daily", 12 + int(33 * cur / tot),
                  f"日K 批次 {cur}/{tot}", stage_pct=int(100 * cur / tot), skip_log=True)
-        written_daily = kline_sync.sync_and_persist_daily_batch(
-            universe, repo, capset,
-            start_date=_dt.combine(start_date, _dt.min.time()),
-            end_date=_dt.combine(today, _dt.min.time()),
-            on_chunk_done=_daily_chunk_progress,
+        def _daily_sync_round(todo: list[str]) -> int:
+            return kline_sync.sync_and_persist_daily_batch(
+                todo, repo, capset,
+                start_date=_dt.combine(start_date, _dt.min.time()),
+                end_date=_dt.combine(today, _dt.min.time()),
+                on_chunk_done=_daily_chunk_progress,
+            )
+        written_daily = _sync_with_auth_resume(
+            _daily_sync_round, symbols=universe, emit=emit, stage="sync_daily", progress_pct=45,
+            missing_fn=lambda: _missing_daily_symbols(repo, universe, start_date, today),
         )
         new_daily_days = 365
         emit("sync_daily", 45, "日K 完成")
@@ -427,10 +507,14 @@ def run_now(
         def _adj_chunk_progress(cur: int, tot: int) -> None:
             emit("sync_adj", 50 + int(10 * cur / tot),
                  f"除权因子批次 {cur}/{tot}", stage_pct=int(100 * cur / tot), skip_log=True)
-        _written_adj, affected_symbols = kline_sync.sync_adj_factor(
-            universe, repo, capset,
-            start_time=adj_start, end_time=adj_end,
-            on_chunk_done=_adj_chunk_progress,
+        def _adj_sync_round(todo: list[str]) -> tuple[int, list[str]]:
+            return kline_sync.sync_adj_factor(
+                todo, repo, capset,
+                start_time=adj_start, end_time=adj_end,
+                on_chunk_done=_adj_chunk_progress,
+            )
+        _written_adj, affected_symbols = _sync_with_auth_resume(
+            _adj_sync_round, symbols=universe, emit=emit, stage="sync_adj", progress_pct=50,
         )
         if affected_symbols:
             _refresh_single_view(repo, "adj_factor")
